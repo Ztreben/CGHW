@@ -1,4 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
 import {
   applyBloom,
@@ -22,6 +24,17 @@ const width = Number(process.argv[2] || 420);
 const height = Number(process.argv[3] || 260);
 const spp = Number(process.argv[4] || 1);
 const mode = process.argv[5] || "color";
+let outArg = null;
+let ev = 0;
+let bloom = 0.22;
+for (const arg of process.argv.slice(6)) {
+  if (arg.startsWith("--ev=")) ev = Number(arg.slice(5));
+  else if (arg.startsWith("--bloom=")) bloom = Number(arg.slice(8));
+  else if (!outArg) outArg = arg;
+}
+const outURL = outArg
+  ? pathToFileURL(resolve(outArg))
+  : new URL(`../screenshots/night-${mode}.png`, import.meta.url);
 const objText = readFileSync(new URL("../models/teapot.obj", import.meta.url), "utf8");
 const tracer = createTracer(objText);
 console.log("teapot", tracer.stats.source, tracer.stats.triangles);
@@ -69,11 +82,11 @@ if (spp > 1 && mode === "color") {
   image = denoise(hdr, guide, width, height);
   console.log("denoised");
 }
-const exposure = mode === "color" ? chooseExposure(image) : 1;
-console.log("exposure", exposure.toFixed(3));
-const shown = mode === "color" ? applyBloom(image, width, height, 0.22) : image;
+const exposure = mode === "color" ? chooseExposure(image) * 2 ** ev : 1;
+console.log("exposure", exposure.toFixed(3), "ev", ev, "bloom", bloom);
+const shown = mode === "color" ? applyBloom(image, width, height, bloom) : image;
 const rgba = tonemap(shown, width, height, exposure, mode);
-writePNG(new URL(`../screenshots/night-${mode}.png`, import.meta.url), width, height, rgba);
+writePNG(outURL, width, height, rgba);
 console.log("wrote", mode, width, height);
 
 function crc32(buf) {

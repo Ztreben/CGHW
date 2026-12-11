@@ -46,6 +46,7 @@ let spp = 0;
 let active = false;
 let dirty = false;
 let meshNote = "";
+let paintQueued = false;
 let paintWantsBloom = false;
 
 const workers = [];
@@ -55,7 +56,8 @@ boot();
 
 function boot() {
   const cores = navigator.hardwareConcurrency || 4;
-  const count = Math.max(2, Math.min(4, cores - 1));
+  const count = Math.max(2, Math.min(8, cores - 1));
+  console.log(`workers ${count} hardwareConcurrency ${cores}`);
   for (let i = 0; i < count; i++) {
     const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     const slot = { worker, busy: false, resolve: null };
@@ -76,8 +78,13 @@ function boot() {
       if (resolve) resolve(event.data);
       pump();
     };
-    worker.onerror = () => {
-      statusEl.textContent = "请用本地服务器打开这个页面";
+    worker.onerror = (event) => {
+      const message = event?.message || "未知错误";
+      console.error(`worker 出错：${message}`);
+      const loadFailed = /module|Failed to fetch/i.test(message);
+      statusEl.textContent = loadFailed
+        ? "请用本地服务器打开这个页面"
+        : `worker 出错：${message}`;
       slot.busy = false;
       if (slot.resolve) slot.resolve(null);
       slot.resolve = null;
@@ -241,6 +248,7 @@ async function runLoop() {
 }
 
 async function renderPreview(token, cap, fast) {
+  const started = performance.now();
   const size = pixelSize(cap);
   const resized = allocate(size.w, size.h);
   if (resized) {
@@ -270,11 +278,13 @@ async function renderPreview(token, cap, fast) {
   if (fast) paint(scratch, currentSettings().mode, false);
   else schedulePaint(currentSettings().mode === "color");
   setStatus();
+  console.log(`preview ${width}x${height} fast=${fast} ${(performance.now() - started).toFixed(1)} ms`);
 }
 
 async function refine(token) {
   const target = Number(fields.samples.value);
   const tiles = tileList(width, height, 80);
+  const started = performance.now();
   while (spp < target && token === generation && running && !isFast()) {
     const parts = await Promise.all(tiles.map((tile) => submit(makeJob(tile, "sample", spp))));
     if (token !== generation || isFast()) return;
@@ -289,6 +299,7 @@ async function refine(token) {
     }
     schedulePaint(spp % 4 === 0 || spp >= target);
     setStatus();
+    if (spp === 4) console.log(`refine 4 samples ${(performance.now() - started).toFixed(1)} ms`);
     await new Promise((resolve) => window.setTimeout(resolve, 0));
   }
 }
@@ -302,15 +313,66 @@ function schedulePaint(bloom) {
     paintQueued = false;
     const useBloom = paintWantsBloom;
     paintWantsBloom = false;
-    if (!scratch || schedulePaint.token !== generation) return;
-    paint(scratch, currentSettings().mode, useBloom);
+    const token = schedulePaint.token;
+    if (!scratch || token !== generation) return;
+    const snapshot = new Float32Array(scratch);
+    const guideSnap = guide && guideReady ? new Float32Array(guide) : null;
+    paint(snapshot, currentSettings().mode, useBloom, guideSnap, token);
   });
 }
 
-function paint(hdr, mode, bloom) {
+let denoiseWorker = null;
+let denoiseJob = 0;
+
+function denoiseOffThread(color, guideBuffer, w, h) {
+  return new Promise((resolve) => {
+    const onMain = () => resolve(denoise(color, guideBuffer, w, h));
+    let worker = denoiseWorker;
+    try {
+      if (!worker) {
+        worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+        denoiseWorker = worker;
+      }
+    } catch (error) {
+      onMain();
+      return;
+    }
+    const jobId = ++denoiseJob;
+    const colorCopy = new Float32Array(color);
+    const guideCopy = new Float32Array(guideBuffer);
+    const timer = window.setTimeout(() => {
+      worker.removeEventListener("message", onMessage);
+      onMain();
+    }, 8000);
+    function onMessage(event) {
+      if (!event.data || event.data.kind !== "denoise" || event.data.jobId !== jobId) return;
+      window.clearTimeout(timer);
+      worker.removeEventListener("message", onMessage);
+      resolve(event.data.buffer);
+    }
+    worker.addEventListener("message", onMessage);
+    worker.addEventListener("error", () => {
+      window.clearTimeout(timer);
+      worker.removeEventListener("message", onMessage);
+      onMain();
+    }, { once: true });
+    // 转出的是副本。主线程上的 color / guideBuffer 不被转移，调用方之后仍可使用。
+    // worker 返回的新缓冲转回后归主线程，worker 不再持有它。
+    worker.postMessage(
+      { kind: "denoise", jobId, w, h, color: colorCopy, guide: guideCopy },
+      [colorCopy.buffer, guideCopy.buffer]
+    );
+  });
+}
+
+async function paint(hdr, mode, bloom, guideSnap = null, token = generation) {
   let source = hdr;
-  if (bloom && mode === "color" && fields.denoise.checked && guideReady && spp >= 2 && guide) {
-    source = denoise(hdr, guide, width, height);
+  const should = bloom && mode === "color" && fields.denoise.checked && guideSnap && spp >= 2;
+  if (should) {
+    const t0 = performance.now();
+    source = await denoiseOffThread(hdr, guideSnap, width, height);
+    console.log(`denoise ${(performance.now() - t0).toFixed(1)} ms ${width}x${height}`);
+    if (token !== generation) return;
   }
   if (bloom && mode === "color") source = applyBloom(source, width, height, 0.18);
   display = tonemap(source, width, height, baseExposure * 2 ** Number(fields.ev.value), mode, display);

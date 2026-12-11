@@ -609,6 +609,30 @@ export function selfTest() {
   if (parsed.count !== 1) errors.push("OBJ 三角面解析失败");
   const quad = parseOBJ("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1 4//1\n");
   if (quad.count !== 2) errors.push("OBJ 四边面应拆成两个三角形");
+  const bare = parseOBJ("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+  if (bare.count !== 1) errors.push("无 vn 的三角面应保留");
+  for (let i = 0; i < 3; i++) {
+    const x = bare.normals[i * 3];
+    const y = bare.normals[i * 3 + 1];
+    const z = bare.normals[i * 3 + 2];
+    const len = Math.hypot(x, y, z);
+    if (Math.abs(len - 1) > 1e-6) errors.push("无 vn 的法线不是单位向量");
+    if (Math.abs(x) > 1e-5 || Math.abs(y) > 1e-5 || Math.abs(z - 1) > 1e-5) {
+      errors.push("无 vn 的法线应等于面法线 (0,0,1)");
+    }
+  }
+  let threw = false;
+  let broken = null;
+  try {
+    broken = parseOBJ("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\nf 1 2 3\n");
+  } catch (error) {
+    threw = true;
+  }
+  if (threw || !broken || !(broken.count < 2)) errors.push("越界索引应跳过且不抛异常");
+  const finiteSource = broken || bare;
+  for (let i = 0; i < finiteSource.normals.length; i++) {
+    if (!Number.isFinite(finiteSource.normals[i])) errors.push("法线出现非有限数");
+  }
   if (tracer.stats.triangles < 1000) errors.push("茶壶网格过少");
   void tir;
   return errors;
@@ -1054,7 +1078,7 @@ function sampleGGXReflection(nx, ny, nz, vx, vy, vz, alpha, u1, u2) {
 
 export function denoise(color, guide, w, h) {
   const kernel = [1 / 16, 1 / 4, 3 / 8, 1 / 4, 1 / 16];
-  let src = color;
+  let src = new Float32Array(color);
   let dst = new Float32Array(color.length);
   for (let pass = 0; pass < 4; pass++) {
     const step = 1 << pass;
@@ -1129,7 +1153,7 @@ export function denoise(color, guide, w, h) {
     src = dst;
     dst = swap;
   }
-  return src;
+  return new Float32Array(src);
 }
 
 function sampleLight(light, kind, rng, settings) {
@@ -1195,15 +1219,15 @@ function windowView(x, y) {
   let r = sky[0] * 2.6;
   let g = sky[1] * 2.6;
   let b = sky[2] * 2.6;
-  if (md < 0.055) {
-    r += 26;
-    g += 24;
-    b += 20;
+  if (md < 0.02) {
+    r += 1.85;
+    g += 1.72;
+    b += 1.58;
   }
   const corona = Math.exp(-md * md * 90);
-  r += corona * 7;
-  g += corona * 6.2;
-  b += corona * 5;
+  r += corona * 1.30;
+  g += corona * 1.12;
+  b += corona * 0.95;
   const stars = [
     [0.18, 0.78],
     [0.3, 0.86],
@@ -2070,35 +2094,116 @@ export function parseOBJ(text) {
   const outNormals = [];
   const indices = [];
   const welded = new Map();
+  const needsNormal = new Set();
   function take(vi, ni) {
+    if (!Number.isFinite(vi) || vi === 0) return null;
     if (vi < 0) vi = vertices.length + vi + 1;
     if (ni < 0) ni = normals.length + ni + 1;
+    if (vi < 1 || vi > vertices.length) return null;
+    if (ni > normals.length) return null;
     const key = vi + "/" + ni;
-    let id = welded.get(key);
-    if (id !== undefined) return id;
+    const existing = welded.get(key);
+    if (existing !== undefined) return existing;
     const p = vertices[vi - 1];
-    const n = ni > 0 ? normals[ni - 1] : null;
-    id = positions.length / 3;
+    if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1]) || !Number.isFinite(p[2])) return null;
+    let stored = null;
+    if (ni > 0) {
+      const n = normals[ni - 1];
+      if (!n || !Number.isFinite(n[0]) || !Number.isFinite(n[1]) || !Number.isFinite(n[2])) return null;
+      stored = n;
+    }
+    const id = positions.length / 3;
     positions.push(p[0], p[1], p[2]);
-    if (n) outNormals.push(n[0], n[1], n[2]);
-    else outNormals.push(0, 1, 0);
+    if (stored) outNormals.push(stored[0], stored[1], stored[2]);
+    else {
+      outNormals.push(0, 0, 0);
+      needsNormal.add(id);
+    }
     welded.set(key, id);
     return id;
   }
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
+  const lines = text.split(/\r?\n/);
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex].trim();
     if (!line || line.charCodeAt(0) === 35) continue;
     const parts = line.split(/\s+/);
     const tag = parts[0];
     if (tag === "v" && parts.length >= 4) vertices.push([+parts[1], +parts[2], +parts[3]]);
     else if (tag === "vn" && parts.length >= 4) normals.push([+parts[1], +parts[2], +parts[3]]);
     else if (tag === "f" && parts.length >= 4) {
-      const ids = [];
+      const refs = [];
+      let bad = null;
       for (let i = 1; i < parts.length; i++) {
         const bits = parts[i].split("/");
-        ids.push(take(+bits[0], bits.length > 2 && bits[2] !== "" ? +bits[2] : 0));
+        const vi = +bits[0];
+        const ni = bits.length > 2 && bits[2] !== "" ? +bits[2] : 0;
+        let resolved = vi;
+        if (vi < 0) resolved = vertices.length + vi + 1;
+        let resolvedN = ni;
+        if (ni < 0) resolvedN = normals.length + ni + 1;
+        const vertexOk = Number.isFinite(vi) && vi !== 0 && resolved >= 1 && resolved <= vertices.length;
+        const normalOk = ni === 0 || (resolvedN >= 1 && resolvedN <= normals.length);
+        if (!vertexOk || !normalOk) {
+          bad = parts[i];
+          break;
+        }
+        refs.push([vi, ni]);
       }
-      for (let i = 1; i + 1 < ids.length; i++) indices.push(ids[0], ids[i], ids[i + 1]);
+      if (bad != null || refs.length < 3) {
+        console.warn(`OBJ 第 ${lineIndex + 1} 行索引无效（${bad || line}），已跳过`);
+        continue;
+      }
+      const ids = [];
+      for (const [vi, ni] of refs) {
+        const id = take(vi, ni);
+        if (id == null) {
+          bad = `${vi}/${ni}`;
+          break;
+        }
+        ids.push(id);
+      }
+      if (bad != null || ids.length < 3) {
+        console.warn(`OBJ 第 ${lineIndex + 1} 行索引无效（${bad || line}），已跳过`);
+        continue;
+      }
+      for (let i = 1; i + 1 < ids.length; i++) {
+        const a = ids[0];
+        const b = ids[i];
+        const c = ids[i + 1];
+        indices.push(a, b, c);
+        const ax = positions[a * 3];
+        const ay = positions[a * 3 + 1];
+        const az = positions[a * 3 + 2];
+        const bx = positions[b * 3] - ax;
+        const by = positions[b * 3 + 1] - ay;
+        const bz = positions[b * 3 + 2] - az;
+        const cx = positions[c * 3] - ax;
+        const cy = positions[c * 3 + 1] - ay;
+        const cz = positions[c * 3 + 2] - az;
+        const nx = by * cz - bz * cy;
+        const ny = bz * cx - bx * cz;
+        const nz = bx * cy - by * cx;
+        if (nx * nx + ny * ny + nz * nz < 1e-20) continue;
+        for (const id of [a, b, c]) {
+          if (!needsNormal.has(id)) continue;
+          outNormals[id * 3] += nx;
+          outNormals[id * 3 + 1] += ny;
+          outNormals[id * 3 + 2] += nz;
+        }
+      }
+    }
+  }
+  for (const id of needsNormal) {
+    const o = id * 3;
+    const len = Math.hypot(outNormals[o], outNormals[o + 1], outNormals[o + 2]);
+    if (len < 1e-12) {
+      outNormals[o] = 0;
+      outNormals[o + 1] = 1;
+      outNormals[o + 2] = 0;
+    } else {
+      outNormals[o] /= len;
+      outNormals[o + 1] /= len;
+      outNormals[o + 2] /= len;
     }
   }
   return {

@@ -1,4 +1,4 @@
-import { createTracer } from "./render.js";
+import { createTracer, denoise } from "./render.js";
 
 const objURL = new URL("../models/teapot.obj", import.meta.url);
 let objText = null;
@@ -26,6 +26,13 @@ self.onmessage = (event) => {
       triangles: tracer.stats.triangles,
       source: tracer.stats.source,
     });
+    return;
+  }
+  if (job.kind === "denoise") {
+    // color 和 guide 的 ArrayBuffer 已从主线程转来，这里独占。
+    // denoise 不改它们，返回的新缓冲转回主线程后归主线程所有。
+    const result = denoise(job.color, job.guide, job.w, job.h);
+    self.postMessage({ kind: "denoise", jobId: job.jobId, buffer: result }, [result.buffer]);
     return;
   }
   const buffer = job.kind === "guide" ? tracer.traceGuides(job) : tracer.traceTile(job);
