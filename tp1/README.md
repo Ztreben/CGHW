@@ -70,8 +70,11 @@
 | `js/render.js` | 相机、求交、BVH、着色、OBJ、色调映射 |
 | `js/worker.js` | 追踪一块画面，或跑一次降噪 |
 | `models/teapot.obj` | 茶壶网格，5500 个三角形 |
+| `models/external/stanford-bunny.obj` | Stanford Bunny，只用来验证加载，不进主场景 |
 | `screenshots/night-color.png` | 16 次采样的成图 |
 | `screenshots/night-normal.png` | 法线图，答辩时对照求交 |
+| `screenshots/external-color.png` | 兔子放进同一机位后的成图，只作加载验证 |
+| `screenshots/external-normal.png` | 同一机位的法线，用来看没有 vn 时补出来的法线 |
 | `tools/still.mjs` | 在 Node 里出静帧 |
 | `README.md` | 这份说明 |
 
@@ -103,3 +106,4 @@
 - Edward Angel, Dave Shreiner, *Interactive Computer Graphics*, 8th ed. 第 13 章光线追踪，第 6 章 Blinn–Phong，第 11 章曲线曲面。
 - Peter Shirley, *Ray Tracing in One Weekend*。递归结构、电介质和金属的分法参考了这本小册子，代码是自己写的。
 - 茶壶的生成方式是旋转曲面加 Bézier 扫掠，写成 `models/teapot.obj` 再由加载器读回。不是外部下载的扫描模型。
+- Stanford Bunny，`models/external/stanford-bunny.obj`。没有放进夜窗，只用来确认加载器能读外部网格。文件：https://github.com/alecjacobson/common-3d-test-models/blob/master/data/stanford-bunny.obj 。该仓库注明扫描来自 Stanford 3D Scanning Repository：http://graphics.stanford.edu/data/3Dscanrep/ 。重建论文是 Greg Turk, Marc Levoy, *Zippered Polygon Meshes from Range Images*, SIGGRAPH 1994。Stanford 的使用条件：可以用于研究，也可以免费再分发；不要用于商业，也不要放进售卖的产品，除非得到 Stanford Computer Graphics Laboratory 许可。
