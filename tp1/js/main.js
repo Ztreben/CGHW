@@ -31,6 +31,10 @@ let generation = 0;
 let running = true;
 let dragging = false;
 let scrubbing = false;
+let dragDownAt = 0;
+let dragLoggedFirst = false;
+let fastWorkerLimit = 0;
+let lastPreviewPaint = 0;
 let settleTimer = 0;
 let controlTimer = 0;
 let baseExposure = 1.15;
@@ -48,6 +52,7 @@ let dirty = false;
 let meshNote = "";
 let paintQueued = false;
 let paintWantsBloom = false;
+let paintWantsDenoise = false;
 
 const workers = [];
 const queue = [];
@@ -56,11 +61,12 @@ boot();
 
 function boot() {
   const cores = navigator.hardwareConcurrency || 4;
-  const count = Math.max(2, Math.min(8, cores - 1));
+  // 6 个线程加池内降噪时，12 次采样约 43 秒，超过 34.9 秒的 10%。改回 7 个追踪线程，降噪仍走这个池，不再另开一条。
+  const count = Math.max(2, Math.min(cores - 1, 7));
   console.log(`workers ${count} hardwareConcurrency ${cores}`);
   for (let i = 0; i < count; i++) {
     const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
-    const slot = { worker, busy: false, resolve: null };
+    const slot = { worker, busy: false, fast: false, resolve: null };
     worker.onmessage = (event) => {
       if (event.data && event.data.kind === "ready") {
         if (!boot.reported) {
@@ -111,7 +117,7 @@ function bindControls() {
     syncLabels();
     schedulePaint(true);
   });
-  fields.denoise.addEventListener("input", () => schedulePaint(true));
+  fields.denoise.addEventListener("input", () => schedulePaint(true, true));
   document.querySelector("#reset").addEventListener("click", () => {
     view = defaultView();
     fields.aperture.value = "0";
@@ -144,6 +150,8 @@ function bindControls() {
     pointerId = event.pointerId;
     canvas.setPointerCapture(pointerId);
     dragging = true;
+    dragDownAt = performance.now();
+    dragLoggedFirst = false;
     button = event.button;
     lastX = event.clientX;
     lastY = event.clientY;
@@ -224,6 +232,8 @@ function isFast() {
 function requestRender() {
   generation += 1;
   while (queue.length) queue.shift().resolve(null);
+  // 拖动和滚轮只占用前 3 个 worker。其余的把手上的精修瓦片跑完后就空着。
+  fastWorkerLimit = isFast() ? 3 : 0;
   dirty = true;
   runLoop();
 }
@@ -236,7 +246,7 @@ async function runLoop() {
       dirty = false;
       const token = generation;
       const fast = isFast();
-      const cap = fast ? 280 : 768;
+      const cap = fast ? 180 : 768;
       await renderPreview(token, cap, fast);
       if (token !== generation || isFast()) continue;
       if (running && currentSettings().mode === "color") await refine(token);
@@ -255,7 +265,8 @@ async function renderPreview(token, cap, fast) {
     ctx.fillStyle = "#16130f";
     ctx.fillRect(0, 0, width, height);
   }
-  const tiles = tileList(width, height, fast ? 160 : 80);
+  // 180 的取景上限配 160 的块会合成一块，前 3 个 worker 用不上，所以取景也按 80 切。
+  const tiles = tileList(width, height, 80);
   statusEl.textContent = fast ? "取景" : "预览";
   progressEl.style.transform = "scaleX(0)";
   let finished = 0;
@@ -264,7 +275,8 @@ async function renderPreview(token, cap, fast) {
     if (token !== generation || !result) return;
     blit(preview, result);
     finished += 1;
-    if (!fast && (finished === tiles.length || finished % 4 === 0)) {
+    if (!fast && finished % 8 === 0 && performance.now() - lastPreviewPaint >= 80) {
+      lastPreviewPaint = performance.now();
       scratch.set(preview);
       schedulePaint(false);
     }
@@ -278,15 +290,44 @@ async function renderPreview(token, cap, fast) {
   if (fast) paint(scratch, currentSettings().mode, false);
   else schedulePaint(currentSettings().mode === "color");
   setStatus();
-  console.log(`preview ${width}x${height} fast=${fast} ${(performance.now() - started).toFixed(1)} ms`);
+  const frameMs = performance.now() - started;
+  if (fast) {
+    const sinceDown = dragDownAt ? performance.now() - dragDownAt : frameMs;
+    if (!dragLoggedFirst) {
+      dragLoggedFirst = true;
+      console.log(`drag first ${width}x${height} frame ${frameMs.toFixed(1)} ms sinceDown ${sinceDown.toFixed(1)} ms`);
+    } else {
+      console.log(`drag frame ${width}x${height} ${frameMs.toFixed(1)} ms`);
+    }
+  }
+  console.log(`preview ${width}x${height} fast=${fast} ${frameMs.toFixed(1)} ms`);
 }
 
 async function refine(token) {
   const target = Number(fields.samples.value);
-  const tiles = tileList(width, height, 80);
+  const tiles = tileList(width, height, 40);
   const started = performance.now();
   while (spp < target && token === generation && running && !isFast()) {
-    const parts = await Promise.all(tiles.map((tile) => submit(makeJob(tile, "sample", spp))));
+    const waiting = tiles.map((tile) => {
+      const entry = { settled: false, value: null };
+      entry.promise = submit(makeJob(tile, "sample", spp)).then((value) => {
+        entry.settled = true;
+        entry.value = value;
+        return entry;
+      });
+      return entry;
+    });
+    const parts = [];
+    while (parts.length < waiting.length) {
+      if (token !== generation || !running || isFast()) return;
+      const pending = waiting.filter((entry) => !entry.settled);
+      const entry = await Promise.race([
+        Promise.race(pending.map((item) => item.promise)),
+        new Promise((resolve) => window.setTimeout(() => resolve(null), 16)),
+      ]);
+      if (!entry) continue;
+      parts.push(entry.value);
+    }
     if (token !== generation || isFast()) return;
     for (const part of parts) {
       if (part) addSample(part);
@@ -297,77 +338,71 @@ async function refine(token) {
     for (let i = 0; i < scratch.length; i++) {
       scratch[i] = preview[i] * (1 - fade) + accum[i] * inv * fade;
     }
-    schedulePaint(spp % 4 === 0 || spp >= target);
+    // 中间帧只重画。降噪留到最后一次，避免占着追踪线程。
+    schedulePaint(spp % 4 === 0 || spp >= target, spp >= target);
     setStatus();
     if (spp === 4) console.log(`refine 4 samples ${(performance.now() - started).toFixed(1)} ms`);
     await new Promise((resolve) => window.setTimeout(resolve, 0));
   }
+  if (token === generation && spp >= target) {
+    console.log(`refine done ${spp} ${(performance.now() - started).toFixed(1)} ms`);
+  }
 }
 
-function schedulePaint(bloom) {
+function schedulePaint(bloom, denoiseNow = false) {
   paintWantsBloom = paintWantsBloom || bloom;
+  paintWantsDenoise = paintWantsDenoise || denoiseNow;
   schedulePaint.token = generation;
   if (paintQueued) return;
   paintQueued = true;
   window.requestAnimationFrame(() => {
     paintQueued = false;
     const useBloom = paintWantsBloom;
+    const useDenoise = paintWantsDenoise;
     paintWantsBloom = false;
+    paintWantsDenoise = false;
     const token = schedulePaint.token;
     if (!scratch || token !== generation) return;
     const snapshot = new Float32Array(scratch);
     const guideSnap = guide && guideReady ? new Float32Array(guide) : null;
-    paint(snapshot, currentSettings().mode, useBloom, guideSnap, token);
+    paint(snapshot, currentSettings().mode, useBloom, guideSnap, token, useDenoise);
   });
 }
 
-let denoiseWorker = null;
 let denoiseJob = 0;
 
 function denoiseOffThread(color, guideBuffer, w, h) {
+  const onMain = () => denoise(color, guideBuffer, w, h);
+  if (!workers.length) return Promise.resolve(onMain());
+  const jobId = ++denoiseJob;
+  const colorCopy = new Float32Array(color);
+  const guideCopy = new Float32Array(guideBuffer);
   return new Promise((resolve) => {
-    const onMain = () => resolve(denoise(color, guideBuffer, w, h));
-    let worker = denoiseWorker;
-    try {
-      if (!worker) {
-        worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
-        denoiseWorker = worker;
-      }
-    } catch (error) {
-      onMain();
-      return;
-    }
-    const jobId = ++denoiseJob;
-    const colorCopy = new Float32Array(color);
-    const guideCopy = new Float32Array(guideBuffer);
-    const timer = window.setTimeout(() => {
-      worker.removeEventListener("message", onMessage);
-      onMain();
-    }, 8000);
-    function onMessage(event) {
-      if (!event.data || event.data.kind !== "denoise" || event.data.jobId !== jobId) return;
+    let settled = false;
+    const finish = (buf) => {
+      if (settled) return;
+      settled = true;
       window.clearTimeout(timer);
-      worker.removeEventListener("message", onMessage);
-      resolve(event.data.buffer);
-    }
-    worker.addEventListener("message", onMessage);
-    worker.addEventListener("error", () => {
-      window.clearTimeout(timer);
-      worker.removeEventListener("message", onMessage);
-      onMain();
-    }, { once: true });
-    // 转出的是副本。主线程上的 color / guideBuffer 不被转移，调用方之后仍可使用。
-    // worker 返回的新缓冲转回后归主线程，worker 不再持有它。
-    worker.postMessage(
+      resolve(buf);
+    };
+    const timer = window.setTimeout(() => finish(onMain()), 8000);
+    // 交给追踪池里空出来的那一个，不再另开线程。转出的是副本，scratch 仍可接着写。
+    submit(
       { kind: "denoise", jobId, w, h, color: colorCopy, guide: guideCopy },
       [colorCopy.buffer, guideCopy.buffer]
-    );
+    ).then((msg) => {
+      if (msg && msg.kind === "denoise" && msg.jobId === jobId) finish(msg.buffer);
+      else finish(onMain());
+    });
   });
 }
 
-async function paint(hdr, mode, bloom, guideSnap = null, token = generation) {
+async function paint(hdr, mode, bloom, guideSnap = null, token = generation, denoiseNow = false) {
   let source = hdr;
-  const should = bloom && mode === "color" && fields.denoise.checked && guideSnap && spp >= 2;
+  const target = Number(fields.samples.value);
+  const finished = spp >= target;
+  // 自动路径只在收尾降噪。denoiseNow 是用户拨了开关，勾上就立刻做，取消就立刻拿掉。
+  const should = mode === "color" && guideSnap && spp >= 2 && fields.denoise.checked && (denoiseNow || finished);
   if (should) {
     const t0 = performance.now();
     source = await denoiseOffThread(hdr, guideSnap, width, height);
@@ -487,21 +522,42 @@ function makeJob(tile, kind, sampleIndex) {
   };
 }
 
-function submit(job) {
+function submit(job, transfer) {
   return new Promise((resolve) => {
-    queue.push({ job, resolve });
+    queue.push({ job, resolve, transfer });
     pump();
   });
 }
 
+function dispatch(slot, next) {
+  slot.resolve = next.resolve;
+  if (next.transfer) slot.worker.postMessage(next.job, next.transfer);
+  else slot.worker.postMessage(next.job);
+}
+
 function pump() {
+  if (fastWorkerLimit > 0) {
+    let assigned = 0;
+    for (const slot of workers) if (slot.busy && slot.fast) assigned++;
+    for (const slot of workers) {
+      if (assigned >= fastWorkerLimit) return;
+      if (slot.busy) continue;
+      const next = queue.shift();
+      if (!next) return;
+      slot.busy = true;
+      slot.fast = true;
+      assigned++;
+      dispatch(slot, next);
+    }
+    return;
+  }
   for (const slot of workers) {
     if (slot.busy) continue;
     const next = queue.shift();
     if (!next) return;
     slot.busy = true;
-    slot.resolve = next.resolve;
-    slot.worker.postMessage(next.job);
+    slot.fast = false;
+    dispatch(slot, next);
   }
 }
 

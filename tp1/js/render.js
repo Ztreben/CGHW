@@ -714,6 +714,24 @@ export function applyBloom(hdr, w, h, strength = 0.28) {
   return out;
 }
 
+// 均匀 4096 格直接取整，暗部会差到 5 级。按下标的平方存 8 位结果，暗部更密，量化后只差 0 或 1。
+const GAMMA_LUT_N = 4096;
+const gammaByte = new Uint8Array(GAMMA_LUT_N + 1);
+{
+  const gammaExp = 1 / 2.2;
+  for (let i = 0; i <= GAMMA_LUT_N; i++) {
+    const u = i / GAMMA_LUT_N;
+    gammaByte[i] = clamp255(Math.pow(u * u, gammaExp) * 255);
+  }
+}
+
+function gammaByteOf(x) {
+  if (x <= 0) return 0;
+  if (x >= 1) return 255;
+  const t = Math.sqrt(x) * GAMMA_LUT_N;
+  return gammaByte[t < GAMMA_LUT_N ? t | 0 : GAMMA_LUT_N];
+}
+
 export function tonemap(hdr, w, h, exposure, mode, reuse) {
   const rgba = reuse && reuse.length === w * h * 4 ? reuse : new Uint8ClampedArray(w * h * 4);
   const debug = mode && mode !== "color";
@@ -723,6 +741,7 @@ export function tonemap(hdr, w, h, exposure, mode, reuse) {
       const u = (x / w - 0.5) * 2;
       const vig = debug ? 1 : 1 - 0.18 * (u * u + v * v);
       const o = (y * w + x) * 3;
+      const d = o + (y * w + x);
       let r = hdr[o];
       let g = hdr[o + 1];
       let b = hdr[o + 2];
@@ -730,11 +749,12 @@ export function tonemap(hdr, w, h, exposure, mode, reuse) {
         r = aces(Math.max(0, r * exposure * vig));
         g = aces(Math.max(0, g * exposure * vig));
         b = aces(Math.max(0, b * exposure * vig));
-        r = Math.pow(r, 1 / 2.2);
-        g = Math.pow(g, 1 / 2.2);
-        b = Math.pow(b, 1 / 2.2);
+        rgba[d] = gammaByteOf(r);
+        rgba[d + 1] = gammaByteOf(g);
+        rgba[d + 2] = gammaByteOf(b);
+        rgba[d + 3] = 255;
+        continue;
       }
-      const d = (y * w + x) * 4;
       rgba[d] = clamp255(r * 255);
       rgba[d + 1] = clamp255(g * 255);
       rgba[d + 2] = clamp255(b * 255);
