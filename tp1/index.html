@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>夜窗 · 光线追踪</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&family=Outfit:wght@380;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <canvas id="view" aria-label="夜窗，光线追踪画面"></canvas>
+  <header>
+    <h1>夜窗</h1>
+    <p class="lead">从每个像素往回追光。玻璃会折出一圈色边，金属倒映这间屋子，影子落在地砖上。</p>
+    <p class="help">拖动环视，滚轮推进，右键平移。</p>
+  </header>
+  <form class="dock" id="dock">
+    <label>
+      <span>反射率 <output id="reflectivity-out"></output></span>
+      <input id="reflectivity" type="range" min="0" max="1" step="0.01" value="1">
+    </label>
+    <label>
+      <span>递归 <output id="depth-out"></output></span>
+      <input id="depth" type="range" min="1" max="8" step="1" value="5">
+    </label>
+    <label>
+      <span>采样 <output id="samples-out"></output></span>
+      <input id="samples" type="range" min="4" max="48" step="1" value="12">
+    </label>
+    <label>
+      <span>光圈 <output id="aperture-out"></output></span>
+      <input id="aperture" type="range" min="0" max="0.06" step="0.001" value="0">
+    </label>
+    <label>
+      <span>曝光 <output id="ev-out"></output></span>
+      <input id="ev" type="range" min="-2" max="2" step="0.05" value="0">
+    </label>
+    <label class="check">
+      <input id="indirect" type="checkbox" checked>
+      间接光
+    </label>
+    <label class="check">
+      <input id="dispersion" type="checkbox" checked>
+      色散
+    </label>
+    <label class="check">
+      <input id="hard" type="checkbox">
+      硬阴影
+    </label>
+    <label class="check">
+      <input id="denoise" type="checkbox" checked>
+      降噪
+    </label>
+    <label>
+      <span>视图</span>
+      <select id="mode">
+        <option value="color">成图</option>
+        <option value="normal">法线</option>
+        <option value="albedo">材质</option>
+        <option value="depth">深度</option>
+      </select>
+    </label>
+    <button type="button" id="reset">回到取景</button>
+    <button type="button" id="pause">暂停</button>
+    <p class="status" id="status">正在出图</p>
+  </form>
+  <div class="progress" aria-hidden="true"><i id="progress"></i></div>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

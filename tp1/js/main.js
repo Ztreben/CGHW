@@ -1,0 +1,485 @@
+import {
+  applyBloom,
+  chooseExposure,
+  defaultView,
+  denoise,
+  tonemap,
+  viewToCamera,
+} from "./render.js";
+
+const canvas = document.querySelector("#view");
+const ctx = canvas.getContext("2d", { alpha: false });
+const statusEl = document.querySelector("#status");
+const progressEl = document.querySelector("#progress");
+const pauseBtn = document.querySelector("#pause");
+
+const fields = {
+  reflectivity: document.querySelector("#reflectivity"),
+  depth: document.querySelector("#depth"),
+  samples: document.querySelector("#samples"),
+  aperture: document.querySelector("#aperture"),
+  ev: document.querySelector("#ev"),
+  indirect: document.querySelector("#indirect"),
+  dispersion: document.querySelector("#dispersion"),
+  denoise: document.querySelector("#denoise"),
+  hard: document.querySelector("#hard"),
+  mode: document.querySelector("#mode"),
+};
+
+let view = defaultView();
+let generation = 0;
+let running = true;
+let dragging = false;
+let scrubbing = false;
+let settleTimer = 0;
+let controlTimer = 0;
+let baseExposure = 1.15;
+let width = 0;
+let height = 0;
+let preview = null;
+let accum = null;
+let scratch = null;
+let display = null;
+let guide = null;
+let guideReady = false;
+let spp = 0;
+let active = false;
+let dirty = false;
+let meshNote = "";
+let paintWantsBloom = false;
+
+const workers = [];
+const queue = [];
+
+boot();
+
+function boot() {
+  const cores = navigator.hardwareConcurrency || 4;
+  const count = Math.max(2, Math.min(4, cores - 1));
+  for (let i = 0; i < count; i++) {
+    const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+    const slot = { worker, busy: false, resolve: null };
+    worker.onmessage = (event) => {
+      if (event.data && event.data.kind === "ready") {
+        if (!boot.reported) {
+          boot.reported = true;
+          meshNote = event.data.source === "teapot.obj"
+            ? `OBJ ${event.data.triangles}`
+            : "";
+          setStatus();
+        }
+        return;
+      }
+      const resolve = slot.resolve;
+      slot.busy = false;
+      slot.resolve = null;
+      if (resolve) resolve(event.data);
+      pump();
+    };
+    worker.onerror = () => {
+      statusEl.textContent = "请用本地服务器打开这个页面";
+      slot.busy = false;
+      if (slot.resolve) slot.resolve(null);
+      slot.resolve = null;
+    };
+    workers.push(slot);
+    worker.postMessage({ kind: "ping" });
+  }
+  document.querySelector("#dock").addEventListener("submit", (event) => event.preventDefault());
+  bindControls();
+  syncLabels();
+  requestRender();
+}
+
+function bindControls() {
+  const retrace = [fields.reflectivity, fields.depth, fields.samples, fields.aperture, fields.indirect, fields.dispersion, fields.hard, fields.mode];
+  for (const el of retrace) {
+    el.addEventListener("input", () => {
+      syncLabels();
+      window.clearTimeout(controlTimer);
+      controlTimer = window.setTimeout(() => requestRender(), 90);
+    });
+  }
+  fields.ev.addEventListener("input", () => {
+    syncLabels();
+    schedulePaint(true);
+  });
+  fields.denoise.addEventListener("input", () => schedulePaint(true));
+  document.querySelector("#reset").addEventListener("click", () => {
+    view = defaultView();
+    fields.aperture.value = "0";
+    fields.ev.value = "0";
+    fields.reflectivity.value = "1";
+    fields.depth.value = "5";
+    syncLabels();
+    requestRender();
+  });
+  pauseBtn.addEventListener("click", () => {
+    running = !running;
+    pauseBtn.textContent = running ? "暂停" : "继续";
+    if (running) requestRender();
+  });
+  window.addEventListener("keydown", (event) => {
+    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
+    if (event.key === "r" || event.key === "R") {
+      document.querySelector("#reset").click();
+    } else if (event.key === " ") {
+      event.preventDefault();
+      pauseBtn.click();
+    }
+  });
+
+  let pointerId = null;
+  let lastX = 0;
+  let lastY = 0;
+  let button = 0;
+  canvas.addEventListener("pointerdown", (event) => {
+    pointerId = event.pointerId;
+    canvas.setPointerCapture(pointerId);
+    dragging = true;
+    button = event.button;
+    lastX = event.clientX;
+    lastY = event.clientY;
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    if (!dragging || event.pointerId !== pointerId) return;
+    const dx = event.clientX - lastX;
+    const dy = event.clientY - lastY;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    if (button === 2 || event.shiftKey) pan(dx, dy);
+    else {
+      view.theta -= dx * 0.0055;
+      view.phi = Math.min(1.52, Math.max(0.55, view.phi + dy * 0.004));
+    }
+    requestRender();
+  });
+  const endDrag = (event) => {
+    if (!dragging) return;
+    if (event && pointerId !== null && event.pointerId !== pointerId) return;
+    dragging = false;
+    pointerId = null;
+    requestRender();
+  };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+  canvas.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    view.dist = Math.min(7.5, Math.max(1.35, view.dist * Math.exp(event.deltaY * 0.0011)));
+    scrubbing = true;
+    window.clearTimeout(settleTimer);
+    settleTimer = window.setTimeout(() => {
+      scrubbing = false;
+      requestRender();
+    }, 160);
+    requestRender();
+  }, { passive: false });
+
+  let resizeTimer = 0;
+  window.addEventListener("resize", () => {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => requestRender(), 160);
+  });
+}
+
+function syncLabels() {
+  document.querySelector("#reflectivity-out").textContent = Number(fields.reflectivity.value).toFixed(2);
+  document.querySelector("#depth-out").textContent = fields.depth.value;
+  document.querySelector("#samples-out").textContent = fields.samples.value;
+  const aperture = Number(fields.aperture.value);
+  document.querySelector("#aperture-out").textContent = aperture === 0 ? "针孔" : aperture.toFixed(3);
+  const ev = Number(fields.ev.value);
+  document.querySelector("#ev-out").textContent = `${ev > 0 ? "+" : ""}${ev.toFixed(2)}`;
+}
+
+function currentSettings() {
+  return {
+    maxDepth: Number(fields.depth.value),
+    reflectivity: Number(fields.reflectivity.value),
+    indirect: fields.indirect.checked ? 0.55 : 0,
+    dispersion: fields.dispersion.checked,
+    softShadow: !fields.hard.checked,
+    mode: fields.mode.value,
+  };
+}
+
+function currentCamera() {
+  const camera = viewToCamera(view);
+  camera.aperture = Number(fields.aperture.value);
+  return camera;
+}
+
+function isFast() {
+  return dragging || scrubbing;
+}
+
+function requestRender() {
+  generation += 1;
+  while (queue.length) queue.shift().resolve(null);
+  dirty = true;
+  runLoop();
+}
+
+async function runLoop() {
+  if (active) return;
+  active = true;
+  try {
+    while (dirty) {
+      dirty = false;
+      const token = generation;
+      const fast = isFast();
+      const cap = fast ? 280 : 768;
+      await renderPreview(token, cap, fast);
+      if (token !== generation || isFast()) continue;
+      if (running && currentSettings().mode === "color") await refine(token);
+    }
+  } finally {
+    active = false;
+    if (dirty) runLoop();
+  }
+}
+
+async function renderPreview(token, cap, fast) {
+  const size = pixelSize(cap);
+  const resized = allocate(size.w, size.h);
+  if (resized) {
+    ctx.fillStyle = "#16130f";
+    ctx.fillRect(0, 0, width, height);
+  }
+  const tiles = tileList(width, height, fast ? 160 : 80);
+  statusEl.textContent = fast ? "取景" : "预览";
+  progressEl.style.transform = "scaleX(0)";
+  let finished = 0;
+  await Promise.all(tiles.map(async (tile) => {
+    const result = await submit(makeJob(tile, "preview", 0));
+    if (token !== generation || !result) return;
+    blit(preview, result);
+    finished += 1;
+    if (!fast && (finished === tiles.length || finished % 4 === 0)) {
+      scratch.set(preview);
+      schedulePaint(false);
+    }
+  }));
+  if (token !== generation) return;
+  if (!fast && currentSettings().mode === "color") {
+    baseExposure = chooseExposure(preview);
+    collectGuides(token);
+  }
+  scratch.set(preview);
+  if (fast) paint(scratch, currentSettings().mode, false);
+  else schedulePaint(currentSettings().mode === "color");
+  setStatus();
+}
+
+async function refine(token) {
+  const target = Number(fields.samples.value);
+  const tiles = tileList(width, height, 80);
+  while (spp < target && token === generation && running && !isFast()) {
+    const parts = await Promise.all(tiles.map((tile) => submit(makeJob(tile, "sample", spp))));
+    if (token !== generation || isFast()) return;
+    for (const part of parts) {
+      if (part) addSample(part);
+    }
+    spp += 1;
+    const fade = Math.min(1, spp / 6);
+    const inv = 1 / spp;
+    for (let i = 0; i < scratch.length; i++) {
+      scratch[i] = preview[i] * (1 - fade) + accum[i] * inv * fade;
+    }
+    schedulePaint(spp % 4 === 0 || spp >= target);
+    setStatus();
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+  }
+}
+
+function schedulePaint(bloom) {
+  paintWantsBloom = paintWantsBloom || bloom;
+  schedulePaint.token = generation;
+  if (paintQueued) return;
+  paintQueued = true;
+  window.requestAnimationFrame(() => {
+    paintQueued = false;
+    const useBloom = paintWantsBloom;
+    paintWantsBloom = false;
+    if (!scratch || schedulePaint.token !== generation) return;
+    paint(scratch, currentSettings().mode, useBloom);
+  });
+}
+
+function paint(hdr, mode, bloom) {
+  let source = hdr;
+  if (bloom && mode === "color" && fields.denoise.checked && guideReady && spp >= 2 && guide) {
+    source = denoise(hdr, guide, width, height);
+  }
+  if (bloom && mode === "color") source = applyBloom(source, width, height, 0.18);
+  display = tonemap(source, width, height, baseExposure * 2 ** Number(fields.ev.value), mode, display);
+  if (!paint.frame || paint.frame.width !== width || paint.frame.height !== height) {
+    paint.frame = new ImageData(width, height);
+  }
+  paint.frame.data.set(display);
+  ctx.putImageData(paint.frame, 0, 0);
+}
+
+function setStatus() {
+  const mode = fields.mode.value;
+  const target = Number(fields.samples.value);
+  let text = "预览";
+  if (isFast()) text = "取景";
+  else if (mode !== "color") text = "检查图";
+  else if (!running && spp > 0) text = `暂停在 ${spp} / ${target}`;
+  else if (spp > 0) text = `${spp} / ${target} 采样`;
+  statusEl.textContent = meshNote ? `${text} · ${meshNote}` : text;
+  progressEl.style.transform = `scaleX(${Math.min(1, spp / Math.max(1, target))})`;
+}
+
+function pixelSize(cap) {
+  const rect = canvas.getBoundingClientRect();
+  const aspect = rect.width / Math.max(1, rect.height);
+  let w = Math.min(cap, Math.max(200, Math.round(rect.width)));
+  let h = Math.max(120, Math.round(w / aspect));
+  const hCap = Math.round(cap * 0.72);
+  if (h > hCap) {
+    h = hCap;
+    w = Math.max(160, Math.round(h * aspect));
+  }
+  return { w, h };
+}
+
+function allocate(w, h) {
+  const resized = w !== width || h !== height || !preview;
+  if (resized) {
+    width = w;
+    height = h;
+    canvas.width = w;
+    canvas.height = h;
+    preview = new Float32Array(w * h * 3);
+    accum = new Float32Array(w * h * 3);
+    scratch = new Float32Array(w * h * 3);
+    display = null;
+    guide = null;
+    guideReady = false;
+  }
+  preview.fill(0);
+  accum.fill(0);
+  spp = 0;
+  guideReady = false;
+  return resized;
+}
+
+async function collectGuides(token) {
+  guide = new Float32Array(width * height * 8);
+  const tiles = tileList(width, height, 96);
+  const mine = token;
+  await Promise.all(tiles.map(async (tile) => {
+    const result = await submit(makeJob(tile, "guide", 0));
+    if (mine !== generation || !result) return;
+    const buf = result.buffer;
+    for (let row = 0; row < result.h; row++) {
+      const dst = ((result.y + row) * width + result.x) * 8;
+      const src = row * result.w * 8;
+      guide.set(buf.subarray(src, src + result.w * 8), dst);
+    }
+  }));
+  if (mine !== generation) return;
+  guideReady = true;
+  schedulePaint(true);
+}
+
+function tileList(w, h, size) {
+  const tiles = [];
+  for (let y = 0; y < h; y += size) {
+    for (let x = 0; x < w; x += size) {
+      tiles.push({
+        x,
+        y,
+        w: Math.min(size, w - x),
+        h: Math.min(size, h - y),
+      });
+    }
+  }
+  const cx = w / 2;
+  const cy = h / 2;
+  tiles.sort((a, b) => {
+    const da = (a.x + a.w / 2 - cx) ** 2 + (a.y + a.h / 2 - cy) ** 2;
+    const db = (b.x + b.w / 2 - cx) ** 2 + (b.y + b.h / 2 - cy) ** 2;
+    return da - db;
+  });
+  return tiles;
+}
+
+function makeJob(tile, kind, sampleIndex) {
+  const camera = currentCamera();
+  return {
+    ...tile,
+    imageW: width,
+    imageH: height,
+    kind,
+    sampleIndex,
+    eye: camera.eye,
+    target: camera.target,
+    fov: camera.fov,
+    aperture: kind === "preview" ? 0 : camera.aperture,
+    focus: camera.focus,
+    settings: { ...currentSettings(), fast: isFast() },
+  };
+}
+
+function submit(job) {
+  return new Promise((resolve) => {
+    queue.push({ job, resolve });
+    pump();
+  });
+}
+
+function pump() {
+  for (const slot of workers) {
+    if (slot.busy) continue;
+    const next = queue.shift();
+    if (!next) return;
+    slot.busy = true;
+    slot.resolve = next.resolve;
+    slot.worker.postMessage(next.job);
+  }
+}
+
+function blit(dst, tile) {
+  const buf = tile.buffer;
+  for (let row = 0; row < tile.h; row++) {
+    const dstOffset = ((tile.y + row) * width + tile.x) * 3;
+    const srcOffset = row * tile.w * 3;
+    dst.set(buf.subarray(srcOffset, srcOffset + tile.w * 3), dstOffset);
+  }
+}
+
+function addSample(tile) {
+  const buf = tile.buffer;
+  for (let row = 0; row < tile.h; row++) {
+    let dst = ((tile.y + row) * width + tile.x) * 3;
+    let src = row * tile.w * 3;
+    for (let col = 0; col < tile.w; col++) {
+      accum[dst++] += buf[src++];
+      accum[dst++] += buf[src++];
+      accum[dst++] += buf[src++];
+    }
+  }
+}
+
+function pan(dx, dy) {
+  const sinPhi = Math.sin(view.phi);
+  const cosPhi = Math.cos(view.phi);
+  const sinTheta = Math.sin(view.theta);
+  const cosTheta = Math.cos(view.theta);
+  const rightX = cosTheta;
+  const rightZ = -sinTheta;
+  const backX = sinPhi * sinTheta;
+  const backY = cosPhi;
+  const backZ = sinPhi * cosTheta;
+  const upX = backY * rightZ;
+  const upY = backZ * rightX - backX * rightZ;
+  const upZ = -backY * rightX;
+  const scale = view.dist * 0.0016;
+  view.target[0] += (-rightX * dx + upX * dy) * scale;
+  view.target[1] += upY * dy * scale;
+  view.target[2] += (-rightZ * dx + upZ * dy) * scale;
+}
