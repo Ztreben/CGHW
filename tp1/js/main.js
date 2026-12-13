@@ -38,6 +38,7 @@ let lastPreviewPaint = 0;
 let settleTimer = 0;
 let controlTimer = 0;
 let baseExposure = 1.15;
+let exposureTuned = false;
 let width = 0;
 let height = 0;
 let preview = null;
@@ -53,12 +54,18 @@ let meshNote = "";
 let paintQueued = false;
 let paintWantsBloom = false;
 let paintWantsDenoise = false;
+let paintSerial = 0;
 
 const workers = [];
 const queue = [];
 
 boot();
 
+/**
+ * 启动页面。按 min(7, 核数 − 1) 开 worker，至少 2 个。降噪也走这个池，不再另开一条线程。
+ * 每个 worker 先发 ping。模型没读完时消息会在 worker 里排队，不会丢。
+ * 然后绑定控件并请求第一帧。
+ */
 function boot() {
   const cores = navigator.hardwareConcurrency || 4;
   // 6 个线程加池内降噪时，12 次采样约 43 秒，超过 34.9 秒的 10%。改回 7 个追踪线程，降噪仍走这个池，不再另开一条。
@@ -104,6 +111,12 @@ function boot() {
   requestRender();
 }
 
+/**
+ * 绑定滑条、复选框、暂停、复位、键盘和指针。
+ * 改变追踪参数会重新出图。曝光滑条只重做色调映射。降噪开关立刻重画当前累积。
+ * 左键环视，滚轮推拉，右键或 Shift 平移。拖动和滚轮期间走快预览，松手后再精修。
+ * R 回到取景，空格暂停。phi 限制在 0.55 到 1.52，避免相机翻过天顶。
+ */
 function bindControls() {
   const retrace = [fields.reflectivity, fields.depth, fields.samples, fields.aperture, fields.indirect, fields.dispersion, fields.hard, fields.mode];
   for (const el of retrace) {
@@ -198,6 +211,9 @@ function bindControls() {
   });
 }
 
+/**
+ * 把滑条当前值写到旁边的 output 上。光圈为 0 时显示「针孔」。
+ */
 function syncLabels() {
   document.querySelector("#reflectivity-out").textContent = Number(fields.reflectivity.value).toFixed(2);
   document.querySelector("#depth-out").textContent = fields.depth.value;
@@ -208,6 +224,11 @@ function syncLabels() {
   document.querySelector("#ev-out").textContent = `${ev > 0 ? "+" : ""}${ev.toFixed(2)}`;
 }
 
+/**
+ * 读取页面控件，整理成追踪器要的设置。
+ * 间接光勾上时系数是 0.55，和静帧一致。硬阴影勾上时 softShadow 为 false。
+ * @returns {{maxDepth:number,reflectivity:number,indirect:number,dispersion:boolean,softShadow:boolean,mode:string}}
+ */
 function currentSettings() {
   return {
     maxDepth: Number(fields.depth.value),
@@ -219,16 +240,28 @@ function currentSettings() {
   };
 }
 
+/**
+ * 当前轨道相机。光圈以页面滑条为准，不使用 defaultView 里写死的 0。
+ * @returns {{eye:number[],target:number[],fov:number,aperture:number,focus:number}}
+ */
 function currentCamera() {
   const camera = viewToCamera(view);
   camera.aperture = Number(fields.aperture.value);
   return camera;
 }
 
+/**
+ * 正在拖动或滚轮尚未停稳。此时只出低分辨率预览，不累积精修。
+ * @returns {boolean}
+ */
 function isFast() {
   return dragging || scrubbing;
 }
 
+/**
+ * 作废正在排队的块，开始新一轮预览。generation 每调用一次加一，旧结果回来时对不上号就丢掉。
+ * 拖动时最多把 3 个 worker 拨给快预览，其余的把已经发出的精修块算完后空着。
+ */
 function requestRender() {
   generation += 1;
   while (queue.length) queue.shift().resolve(null);
@@ -238,6 +271,10 @@ function requestRender() {
   runLoop();
 }
 
+/**
+ * 串行跑预览和精修。新的 requestRender 只把 dirty 设上，不重入。
+ * 当前轮结束后若期间又拖动过，再开一轮。快预览期间不进入精修。
+ */
 async function runLoop() {
   if (active) return;
   active = true;
@@ -257,6 +294,13 @@ async function runLoop() {
   }
 }
 
+/**
+ * 出一张不抖动的预览，并把它画上去。非拖动时用这张图定第一次自动曝光，同时收集降噪引导。
+ * 块从画面中心往外排，所以静物先出现。token 对不上说明用户又动了，结果作废。
+ * @param {number} token 开始这一轮时的 generation
+ * @param {number} cap 长边像素上限。拖动约 180，停下约 768
+ * @param {boolean} fast 是否处于拖动或滚轮
+ */
 async function renderPreview(token, cap, fast) {
   const started = performance.now();
   const size = pixelSize(cap);
@@ -303,6 +347,13 @@ async function renderPreview(token, cap, fast) {
   console.log(`preview ${width}x${height} fast=${fast} ${frameMs.toFixed(1)} ms`);
 }
 
+/**
+ * 按采样滑条累积精修。每一轮把所有块都收回来再加进 accum，避免半张图多算了一次。
+ * 显示上前 6 次从预览淡入累积平均，所以噪声是慢慢收的，不是第一张就跳变。
+ * 第 4 次采样后用累积平均再定一次自动曝光。预览没有间接光，只靠它会让成图偏亮。
+ * 降噪留到采样目标完成，或用户拨了降噪开关。中间帧只重画。
+ * @param {number} token
+ */
 async function refine(token) {
   const target = Number(fields.samples.value);
   const tiles = tileList(width, height, 40);
@@ -338,6 +389,13 @@ async function refine(token) {
     for (let i = 0; i < scratch.length; i++) {
       scratch[i] = preview[i] * (1 - fade) + accum[i] * inv * fade;
     }
+    // 预览没有间接光，用它定曝光会让精修偏亮。第 4 次采样后按累积平均再定一次，之后只跟滑条。
+    if (!exposureTuned && spp >= 4) {
+      const mean = new Float32Array(accum.length);
+      for (let i = 0; i < mean.length; i++) mean[i] = accum[i] * inv;
+      baseExposure = chooseExposure(mean);
+      exposureTuned = true;
+    }
     // 中间帧只重画。降噪留到最后一次，避免占着追踪线程。
     schedulePaint(spp % 4 === 0 || spp >= target, spp >= target);
     setStatus();
@@ -349,10 +407,17 @@ async function refine(token) {
   }
 }
 
+/**
+ * 把当前 scratch 排进下一帧绘制。同一帧里多次调用会合并，泛光和降噪只要有一次要做就做。
+ * paintSerial 每次调用都增加。较慢的一次绘制回来时序号已经落后，不能再 putImageData。
+ * @param {boolean} bloom 这一帧是否做泛光
+ * @param {boolean} [denoiseNow=false] 用户刚拨了降噪开关时立刻滤一次
+ */
 function schedulePaint(bloom, denoiseNow = false) {
   paintWantsBloom = paintWantsBloom || bloom;
   paintWantsDenoise = paintWantsDenoise || denoiseNow;
   schedulePaint.token = generation;
+  paintSerial += 1;
   if (paintQueued) return;
   paintQueued = true;
   window.requestAnimationFrame(() => {
@@ -362,23 +427,33 @@ function schedulePaint(bloom, denoiseNow = false) {
     paintWantsBloom = false;
     paintWantsDenoise = false;
     const token = schedulePaint.token;
+    const serial = paintSerial;
     if (!scratch || token !== generation) return;
     const snapshot = new Float32Array(scratch);
     const guideSnap = guide && guideReady ? new Float32Array(guide) : null;
-    paint(snapshot, currentSettings().mode, useBloom, guideSnap, token, useDenoise);
+    paint(snapshot, currentSettings().mode, useBloom, guideSnap, token, useDenoise, serial);
   });
 }
 
 let denoiseJob = 0;
 
-function denoiseOffThread(color, guideBuffer, w, h) {
-  const onMain = () => denoise(color, guideBuffer, w, h);
+/**
+ * 把降噪交给追踪池里空出来的 worker。传过去的是副本，主线程可以继续写 scratch。
+ * 8 秒没回来就在主线程自己滤，避免页面一直停在未降噪的最后一帧。
+ * @param {Float32Array} color
+ * @param {Float32Array} guideBuffer
+ * @returns {Promise<Float32Array>}
+ */
+function denoiseOffThread(color, guideBuffer, w, h, aperture) {
+  /** 没有空闲 worker，或对方超时、回复对不上时，在主线程滤同一块缓冲。 */
+  const onMain = () => denoise(color, guideBuffer, w, h, aperture);
   if (!workers.length) return Promise.resolve(onMain());
   const jobId = ++denoiseJob;
   const colorCopy = new Float32Array(color);
   const guideCopy = new Float32Array(guideBuffer);
   return new Promise((resolve) => {
     let settled = false;
+    /** 只接受第一次结果。worker 和 8 秒超时谁先回来用谁，避免降噪做两次。 */
     const finish = (buf) => {
       if (settled) return;
       settled = true;
@@ -388,7 +463,7 @@ function denoiseOffThread(color, guideBuffer, w, h) {
     const timer = window.setTimeout(() => finish(onMain()), 8000);
     // 交给追踪池里空出来的那一个，不再另开线程。转出的是副本，scratch 仍可接着写。
     submit(
-      { kind: "denoise", jobId, w, h, color: colorCopy, guide: guideCopy },
+      { kind: "denoise", jobId, w, h, aperture, color: colorCopy, guide: guideCopy },
       [colorCopy.buffer, guideCopy.buffer]
     ).then((msg) => {
       if (msg && msg.kind === "denoise" && msg.jobId === jobId) finish(msg.buffer);
@@ -397,7 +472,15 @@ function denoiseOffThread(color, guideBuffer, w, h) {
   });
 }
 
-async function paint(hdr, mode, bloom, guideSnap = null, token = generation, denoiseNow = false) {
+/**
+ * 色调映射并画到 canvas。成图在采样收尾或用户打开降噪时先滤波，再按 0.18 做泛光。
+ * 曝光是自动值乘上滑条的 2^EV。检查图不滤波、不泛光。
+ * await 之后若 generation 或 paintSerial 变了，说明有更新的一帧，这次结果丢弃。
+ * @param {Float32Array} hdr 线性 RGB 的快照
+ * @param {number} serial 排进队列时的绘制序号
+ */
+async function paint(hdr, mode, bloom, guideSnap = null, token = generation, denoiseNow = false, serial = paintSerial) {
+  if (serial !== paintSerial) return;
   let source = hdr;
   const target = Number(fields.samples.value);
   const finished = spp >= target;
@@ -405,12 +488,15 @@ async function paint(hdr, mode, bloom, guideSnap = null, token = generation, den
   const should = mode === "color" && guideSnap && spp >= 2 && fields.denoise.checked && (denoiseNow || finished);
   if (should) {
     const t0 = performance.now();
-    source = await denoiseOffThread(hdr, guideSnap, width, height);
+    const aperture = Number(fields.aperture.value);
+    source = await denoiseOffThread(hdr, guideSnap, width, height, aperture);
     console.log(`denoise ${(performance.now() - t0).toFixed(1)} ms ${width}x${height}`);
-    if (token !== generation) return;
+    if (token !== generation || serial !== paintSerial) return;
   }
+  if (serial !== paintSerial || token !== generation) return;
   if (bloom && mode === "color") source = applyBloom(source, width, height, 0.18);
   display = tonemap(source, width, height, baseExposure * 2 ** Number(fields.ev.value), mode, display);
+  if (serial !== paintSerial || token !== generation) return;
   if (!paint.frame || paint.frame.width !== width || paint.frame.height !== height) {
     paint.frame = new ImageData(width, height);
   }
@@ -418,6 +504,10 @@ async function paint(hdr, mode, bloom, guideSnap = null, token = generation, den
   ctx.putImageData(paint.frame, 0, 0);
 }
 
+/**
+ * 更新状态文字和进度条。网格读完后会带上 `OBJ 5500` 这样的三角形数。
+ * 拖动时显示「取景」，检查图显示「检查图」，精修显示「已采样 / 目标」。
+ */
 function setStatus() {
   const mode = fields.mode.value;
   const target = Number(fields.samples.value);
@@ -430,6 +520,12 @@ function setStatus() {
   progressEl.style.transform = `scaleX(${Math.min(1, spp / Math.max(1, target))})`;
 }
 
+/**
+ * 按 canvas 的 CSS 尺寸和长边上限决定实际追踪分辨率，保持宽高比。
+ * 高度再被压到 cap 的 0.72 倍，避免竖窗把像素数撑得太高。
+ * @param {number} cap 长边上限
+ * @returns {{w:number,h:number}}
+ */
 function pixelSize(cap) {
   const rect = canvas.getBoundingClientRect();
   const aspect = rect.width / Math.max(1, rect.height);
@@ -443,6 +539,11 @@ function pixelSize(cap) {
   return { w, h };
 }
 
+/**
+ * 按分辨率准备预览、累积和显示缓冲。尺寸没变就清空复用，不把旧采样留到新机位。
+ * 曝光「已经按累积图重定过」的标记也在这里清掉。
+ * @returns {boolean} 尺寸是否变了。变了就要先涂一层底色，避免旧图画在新尺寸上
+ */
 function allocate(w, h) {
   const resized = w !== width || h !== height || !preview;
   if (resized) {
@@ -461,9 +562,15 @@ function allocate(w, h) {
   accum.fill(0);
   spp = 0;
   guideReady = false;
+  exposureTuned = false;
   return resized;
 }
 
+/**
+ * 收集整幅降噪引导。和预览并行发出，不阻塞精修开始。
+ * 收齐后若这轮还有效，再排一次绘制，让已经累积的帧用上引导。
+ * @param {number} token
+ */
 async function collectGuides(token) {
   guide = new Float32Array(width * height * 8);
   const tiles = tileList(width, height, 96);
@@ -483,6 +590,11 @@ async function collectGuides(token) {
   schedulePaint(true);
 }
 
+/**
+ * 把画面切成边长不超过 size 的块，并按到画面中心的距离排序。先返回的块先被画上，静物先出来。
+ * @param {number} size 块的最大边
+ * @returns {{x:number,y:number,w:number,h:number}[]}
+ */
 function tileList(w, h, size) {
   const tiles = [];
   for (let y = 0; y < h; y += size) {
@@ -505,6 +617,13 @@ function tileList(w, h, size) {
   return tiles;
 }
 
+/**
+ * 组装发给 worker 的一块任务。预览强制光圈为 0。fast 跟随当前是否在拖动。
+ * @param {{x:number,y:number,w:number,h:number}} tile
+ * @param {string} kind "preview"、"sample"、"guide" 或 "denoise"
+ * @param {number} sampleIndex 累积序号，从 0 起
+ * @returns {object}
+ */
 function makeJob(tile, kind, sampleIndex) {
   const camera = currentCamera();
   return {
@@ -522,6 +641,12 @@ function makeJob(tile, kind, sampleIndex) {
   };
 }
 
+/**
+ * 把任务放进队列。transfer 里的 ArrayBuffer 会在 postMessage 时移交所有权，调用后主线程不能再读。
+ * @param {object} job
+ * @param {ArrayBuffer[]} [transfer]
+ * @returns {Promise<object|null>} worker 的回复。被新一轮渲染作废时是 null
+ */
 function submit(job, transfer) {
   return new Promise((resolve) => {
     queue.push({ job, resolve, transfer });
@@ -529,12 +654,21 @@ function submit(job, transfer) {
   });
 }
 
+/**
+ * 把队列头交给一个空闲 worker，并记下它的 resolve，回复到来时再唤醒。
+ * @param {{worker:Worker,busy:boolean,fast:boolean,resolve:Function|null}} slot
+ * @param {{job:object,resolve:Function,transfer:ArrayBuffer[]|undefined}} next
+ */
 function dispatch(slot, next) {
   slot.resolve = next.resolve;
   if (next.transfer) slot.worker.postMessage(next.job, next.transfer);
   else slot.worker.postMessage(next.job);
 }
 
+/**
+ * 把队列里的任务派给空闲 worker。
+ * 拖动时最多同时占用 fastWorkerLimit 个 worker，其余 worker 把手里的旧块算完就停，把核让给快预览。
+ */
 function pump() {
   if (fastWorkerLimit > 0) {
     let assigned = 0;
@@ -561,6 +695,11 @@ function pump() {
   }
 }
 
+/**
+ * 把一块预览结果抄进整幅缓冲。worker 传来的是这块自己的紧密数组，要按整图跨距摆好。
+ * @param {Float32Array} dst
+ * @param {{x:number,y:number,w:number,h:number,buffer:Float32Array}} tile
+ */
 function blit(dst, tile) {
   const buf = tile.buffer;
   for (let row = 0; row < tile.h; row++) {
@@ -570,6 +709,10 @@ function blit(dst, tile) {
   }
 }
 
+/**
+ * 把一次精修样本加进 accum。显示时再除以 spp，所以这里只做加法。
+ * @param {{x:number,y:number,w:number,h:number,buffer:Float32Array}} tile
+ */
 function addSample(tile) {
   const buf = tile.buffer;
   for (let row = 0; row < tile.h; row++) {
@@ -583,6 +726,12 @@ function addSample(tile) {
   }
 }
 
+/**
+ * 在注视点所在的平面上平移目标。右方向和上方向按当前 theta、phi 算，和相机坐标系一致。
+ * 位移量随 dist 放大，拉远之后同样的像素移动对应更大的场景位移。
+ * @param {number} dx 屏幕像素，向右为正
+ * @param {number} dy 屏幕像素，向下为正
+ */
 function pan(dx, dy) {
   const sinPhi = Math.sin(view.phi);
   const cosPhi = Math.cos(view.phi);

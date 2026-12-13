@@ -5,9 +5,47 @@
  * 预览每像素一条确定光线，硬阴影，立刻能看。
  * 精修在此之上累积：抖动抗锯齿、面积光软阴影、粗糙反射、一次漫反射间接光、薄透镜景深。
  * 金属不再叠加 Blinn 高光，避免和“反射到光源”算两次能量。
+ * 暗部只留很少的环境，免得反射到暗墙时变成纯黑。
+ * 漫反射间接线如果直接打到灯或窗户，不再加发光；直接光只走阴影射线。
  * 陶瓷、石材、墙和地面保留 Blinn–Phong 的漫反射与高光。
+ * 曝光、泛光和降噪在 image.js。网格、BVH 和茶壶在 mesh.js。页面仍从这里引入。
  */
 
+import {
+  applyBloom,
+  chooseExposure,
+  clamp01,
+  denoise,
+  exposureForKey,
+  logAverage,
+  tonemap,
+} from "./image.js";
+import { buildBVH, buildTeapot, hitMesh, parseOBJ, teapotToOBJ } from "./mesh.js";
+
+export {
+  applyBloom,
+  buildBVH,
+  buildTeapot,
+  chooseExposure,
+  denoise,
+  exposureForKey,
+  hitMesh,
+  logAverage,
+  parseOBJ,
+  teapotToOBJ,
+  tonemap,
+};
+
+// 水晶进入空气时的折射率差。±0.05 在轮廓上分得开，球心仍是同一条光路。
+const DISPERSION_SHIFTS = [-0.05, 0, 0.05];
+
+
+/**
+ * 默认取景。目标在静物中心附近，俯仰和距离同时看见窗、壶和三颗球。
+ * theta 是绕竖直轴的水平角，phi 是从正上方量下来的极角，fov 是垂直视场角，单位是度。
+ * 光圈 0 表示针孔。
+ * @returns {{target:number[],theta:number,phi:number,dist:number,fov:number,aperture:number}}
+ */
 export function defaultView() {
   return {
     target: [0.02, 0.46, -0.02],
@@ -19,6 +57,12 @@ export function defaultView() {
   };
 }
 
+/**
+ * 把轨道取景换成相机。眼睛放在以 target 为球心的球面上。
+ * focus 等于视线距离，薄透镜的焦平面就落在这组静物上。
+ * @param {{target:number[],theta:number,phi:number,dist:number,fov:number,aperture:number}} view
+ * @returns {{eye:number[],target:number[],fov:number,aperture:number,focus:number}}
+ */
 export function viewToCamera(view) {
   const { target, theta, phi, dist, fov, aperture } = view;
   const st = Math.sin(phi);
@@ -36,11 +80,28 @@ export function viewToCamera(view) {
   };
 }
 
+/**
+ * 建好夜窗场景，返回这块画面专用的追踪器。
+ * 两份命中记录和 Halton 状态都关在闭包里。一个 worker 一次只算一块，不能让两次追踪共用一份采样状态。
+ * @param {string|null} objText teapot.obj 全文。读失败时传 null，改用程序生成的壶
+ * @returns {{traceTile:Function,traceGuides:Function,probe:Function,stats:object}}
+ */
 export function createTracer(objText) {
   const scene = buildScene(objText);
   const hitA = makeHit();
   const hitB = makeHit();
+  // 每个追踪器自己的低差异序列。不能放在模块顶上，否则同一线程里两次追踪会互相改采样。
+  const qmc = { on: false, light: 0, u: new Float64Array(10) };
 
+  /**
+   * 追踪一块像素，返回线性 RGB，长度是 w*h*3。
+   * preview 不抖动、不用光圈、不算间接光，阴影打向灯心。
+   * sample 才做 Halton 抖动、软阴影、粗糙反射和一次间接光。
+   * fast 把反射压到最多 2 层并关掉色散和间接光。三盏灯仍然都算，避免松手后窗户光突然出现。
+   * 法线、材质、深度三种检查图只做一次求交，不着色。法线会翻到朝向相机的一侧再映射到 0–1。
+   * @param {object} job 像素范围、整图尺寸、相机、settings、kind、sampleIndex
+   * @returns {Float32Array}
+   */
   function traceTile(job) {
     const { x, y, w, h, imageW, imageH, kind, sampleIndex } = job;
     let settings = job.settings;
@@ -60,7 +121,7 @@ export function createTracer(objText) {
         const px = x + i;
         const py = y + j;
         const rng = mulberry32(hashSeed(px, py, sampleIndex || 0, kind === "preview" ? 1 : 2));
-        if (kind !== "preview") armQmc(sampleIndex || 0, px, py);
+        if (kind !== "preview") armQmc(sampleIndex || 0, px, py, qmc);
         else qmc.on = false;
         let jitterX = 0;
         let jitterY = 0;
@@ -73,7 +134,7 @@ export function createTracer(objText) {
         let g = 0;
         let b = 0;
         if (mode === "color") {
-          const c = trace(ray, 0, null, kind, rng, settings, false, hitA);
+          const c = trace(ray, 0, null, kind, rng, settings, false, hitA, false);
           r = c[0];
           g = c[1];
           b = c[2];
@@ -114,6 +175,12 @@ export function createTracer(objText) {
     return out;
   }
 
+  /**
+   * 从画面中心打一条针孔射线，返回命中距离。
+   * 页面的焦点跟轨道距离走，不调用它。留着是为了以后把焦点改成「画面中心那一点」。
+   * @param {object} job
+   * @returns {number}
+   */
   function probe(job) {
     const cam = cameraFromJob(job);
     const ray = cameraRay(job.imageW * 0.5, job.imageH * 0.5, job.imageW, job.imageH, cam, 0, null, 0, 0);
@@ -121,7 +188,34 @@ export function createTracer(objText) {
     return ok ? hitA.t : job.focus || 2.5;
   }
 
-  function trace(ray, depth, medium, kind, rng, settings, splitUsed, rec) {
+  /**
+   * Whitted 积分器。沿这条射线找到最近的表面，再按材质决定反射、折射和直接光。
+   *
+   * 玻璃用精确菲涅尔把能量分成反射和折射。折射方向由 Snell 定律给出，超过临界角就只留反射。
+   * 水晶在从空气进入的那一次，用三条固定折射率各追一个颜色通道；已经拆过，或是从玻璃里出来，就不再拆。
+   * 人在吸收介质里时，整段路程乘 Beer–Lambert：exp(−σ t)。
+   *
+   * 金属只留大约 6% 反照率的环境，再加上 Schlick 反射。不加 Blinn，否则灯既被反射线看见，又被高光加一次。
+   * 陶瓷、石材、墙和地面保留环境、Lambert 漫反射和 Blinn 高光。半角向量是 H = normalize(L − D)：
+   * D 从相机指向表面，视线是 −D，所以 L + V = L − D。然后再按缩小过的菲涅尔混进一条镜面反射。
+   *
+   * 间接光只在深度 0、非预览、非导体上追一条。方向按余弦加权取样。
+   * missLight 为真时，这条线直接看见灯或窗户就返回黑色，直接光只走阴影射线。
+   *
+   * 递归会改写同一份 rec。往下追之前，交点、法线和材质已经抄进局部变量。
+   *
+   * @param {{ox:number,oy:number,oz:number,dx:number,dy:number,dz:number}} ray 原点与单位方向
+   * @param {number} depth 主射线是 0。大于 settings.maxDepth 时返回黑色
+   * @param {number[]|null} medium 当前介质的吸收系数，空气中为 null
+   * @param {string} kind "preview" 或 "sample"
+   * @param {Function} rng 属于这一个像素、这一次采样
+   * @param {object} settings 反射率、层数、间接光、色散、软阴影、fast
+   * @param {boolean} splitUsed 这条路径已经为色散拆过一次
+   * @param {object} rec 可复用的命中记录
+   * @param {boolean} missLight 为真时，直接看见发光体返回黑色
+   * @returns {number[]} 线性 RGB
+   */
+  function trace(ray, depth, medium, kind, rng, settings, splitUsed, rec, missLight) {
     if (depth > settings.maxDepth) return [0, 0, 0];
     const ok = hitScene(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, 1e-4, 1e9, rec);
     if (!ok) {
@@ -140,9 +234,14 @@ export function createTracer(objText) {
 
     if (rec.role === "back") {
       const win = windowView(rec.px, rec.py);
-      if (win) return [win[0] * br, win[1] * bg, win[2] * bb];
+      if (win) {
+        // 漫反射间接线直接看见窗户时，这份光已经由阴影射线算过。
+        if (missLight) return [0, 0, 0];
+        return [win[0] * br, win[1] * bg, win[2] * bb];
+      }
     }
     if (rec.emissive) {
+      if (missLight) return [0, 0, 0];
       const e = emissionOf(rec);
       return [e[0] * br, e[1] * bg, e[2] * bb];
     }
@@ -175,11 +274,11 @@ export function createTracer(objText) {
       const ro = offset(px, py, pz, nx, ny, nz, 1);
       const reflectRay = { ox: ro[0], oy: ro[1], oz: ro[2], dx: rd[0], dy: rd[1], dz: rd[2] };
       const rc = Fr > 0.004 && depth < settings.maxDepth
-        ? trace(reflectRay, depth + 1, medium, kind, rng, settings, splitUsed, rec)
+        ? trace(reflectRay, depth + 1, medium, kind, rng, settings, splitUsed, rec, false)
         : [0, 0, 0];
 
       if (mat.disperse && settings.dispersion && !splitUsed && outside) {
-        const shifts = [-0.02, 0, 0.02];
+        const shifts = DISPERSION_SHIFTS;
         const out = [0, 0, 0];
         for (let c = 0; c < 3; c++) {
           const refr = refractDir(ray.dx, ray.dy, ray.dz, nx, ny, nz, 1, ior + shifts[c]);
@@ -195,7 +294,8 @@ export function createTracer(objText) {
               rng,
               settings,
               true,
-              rec
+              rec,
+              false
             );
             tc = col[c];
           } else {
@@ -219,7 +319,8 @@ export function createTracer(objText) {
           rng,
           settings,
           splitUsed,
-          rec
+          rec,
+          false
         );
       } else if (!refr) {
         return [rc[0] * br, rc[1] * bg, rc[2] * bb];
@@ -237,16 +338,23 @@ export function createTracer(objText) {
     let lb = 0;
     const metal = mat.metal;
 
-    if (!metal) {
+    if (metal) {
+      // 大约反照率的 6%。比反射小一个量级，只把死黑抬成暗金或暗银。
+      const amb = 0.06;
+      lr = albedo[0] * amb;
+      lg = albedo[1] * amb;
+      lb = albedo[2] * amb;
+    } else {
       lr = albedo[0] * mat.ka * 0.45;
       lg = albedo[1] * mat.ka * 0.5;
       lb = albedo[2] * mat.ka * 0.7;
     }
 
-    const lightLimit = settings.fast ? 1 : scene.lights.length;
+    // 快预览已经砍了分辨率、反射层数、色散和间接光。灯如果只留吊灯，松手后窗户光会突然出现。
+    const lightLimit = scene.lights.length;
     for (let li = 0; li < lightLimit; li++) {
       const light = scene.lights[li];
-      const sample = sampleLight(light, kind, rng, settings);
+      const sample = sampleLight(light, kind, rng, settings, qmc);
       const lx = sample.x - px;
       const ly = sample.y - py;
       const lz = sample.z - pz;
@@ -261,8 +369,8 @@ export function createTracer(objText) {
       if (ndotl <= 0) continue;
       const lcos = -(sample.nx * Lx + sample.ny * Ly + sample.nz * Lz);
       if (lcos <= 0) continue;
-      const shadowBias = rec.prim === "mesh" ? 0.028 : 0.0045;
-      const shadowOrigin = offset(px, py, pz, nx, ny, nz, 1, shadowBias);
+      const basis = shadowBasis(nx, ny, nz, rec);
+      const shadowOrigin = offset(px, py, pz, basis.nx, basis.ny, basis.nz, 1, basis.bias);
       const vis = shadow(shadowOrigin[0], shadowOrigin[1], shadowOrigin[2], Lx, Ly, Lz, dist, hitB);
       if (vis[0] + vis[1] + vis[2] <= 0) continue;
       const geom = (ndotl * lcos * sample.area) / (dist2 + 0.12);
@@ -338,7 +446,8 @@ export function createTracer(objText) {
         rng,
         settings,
         splitUsed,
-        rec
+        rec,
+        false
       );
       if (metal) {
         lr += rc[0] * fr * kr;
@@ -368,7 +477,8 @@ export function createTracer(objText) {
         rng,
         settings,
         splitUsed,
-        rec
+        rec,
+        true
       );
       const cap = 3.5;
       lr += albedo[0] * mat.kd * Math.min(ic[0], cap) * settings.indirect;
@@ -379,6 +489,15 @@ export function createTracer(objText) {
     return [lr * br, lg * bg, lb * bb];
   }
 
+  /**
+   * 阴影射线。从表面上一点沿直线走向灯上的采样点，看中间有没有挡住。
+   * 不透明物体把可见度变成 0。玻璃不改变方向，只按玻璃内部的路程做 Beer–Lambert，所以红宝石的影子是红的。
+   * 这不是焦散：焦散要光线弯折后再聚起来，这里的阴影射线是直的。
+   * 打进窗户开口就当作没被墙挡住。发光片本身跳过。最多穿 8 次，避免重叠几何把循环跑死。
+   * @param {number} maxT 到灯采样点的距离，更远的交点不算遮挡
+   * @param {object} rec 与着色分开的命中记录
+   * @returns {number[]} 三通道可见度，1 表示这盏灯完全看见
+   */
   function shadow(ox, oy, oz, dx, dy, dz, maxT, rec) {
     let tMin = 0.002;
     const vis = [1, 1, 1];
@@ -416,6 +535,16 @@ export function createTracer(objText) {
     return vis;
   }
 
+  /**
+   * 射线与整个场景求交，把最近的一次写进 rec。
+   * 平面用 t = (w − N·O) / (N·D)，并且只接受从正面打来的射线，围墙的法线朝房间里面。
+   * 球体解 t² + 2(OC·D)t + (OC·OC − r²) = 0，方向必须是单位向量，取最近的正根。
+   * 圆柱、盒子、四边形和茶壶网格分别交给后面的函数。网格若更近，会盖掉前面写下的 rec。
+   * @param {number} tMin 近处忽略。主射线用 1e-4，配合原点偏移躲开自交
+   * @param {number} tMax 远处忽略，调用中会收成当前最近的 t
+   * @param {object} rec 输出。字段有 t、交点、着色法线、几何法线、材质、role、prim
+   * @returns {boolean}
+   */
   function hitScene(ox, oy, oz, dx, dy, dz, tMin, tMax, rec) {
     let best = tMax;
     let any = false;
@@ -495,6 +624,13 @@ export function createTracer(objText) {
     return any;
   }
 
+  /**
+   * 为降噪写引导缓冲。每个像素 8 个数：反照率、朝向相机的法线、距离、是否光滑。
+   * 玻璃和金属标成光滑。降噪时这些像素颜色差一大权重就接近 0，倒影不会被抹平。
+   * 这里一律用针孔，和光圈无关。光圈拉开后，降噪侧会放宽法线和深度的门槛。
+   * @param {object} job
+   * @returns {Float32Array}
+   */
   function traceGuides(job) {
     const { x, y, w, h, imageW, imageH } = job;
     const cam = cameraFromJob(job);
@@ -558,6 +694,11 @@ export function createTracer(objText) {
   };
 }
 
+/**
+ * 不打开页面也能核对的不变量：菲涅尔正入射、全内反射、OBJ 拆面、缺法线、壶钮注释、曝光和泛光。
+ * 返回中文原因数组。空数组表示通过。出静帧前会先跑它。
+ * @returns {string[]}
+ */
 export function selfTest() {
   const errors = [];
   const f0 = fresnel(1, 1, 1.5);
@@ -634,195 +775,60 @@ export function selfTest() {
     if (!Number.isFinite(finiteSource.normals[i])) errors.push("法线出现非有限数");
   }
   if (tracer.stats.triangles < 1000) errors.push("茶壶网格过少");
+  const noKnob = parseOBJ("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+  if (noKnob.knobLocal) errors.push("没有 knob 注释时不应生成壶钮");
+  const withKnob = parseOBJ("# knob 0 1.34 0\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+  if (!withKnob.knobLocal || Math.abs(withKnob.knobLocal[1] - 1.34) > 1e-6) {
+    errors.push("knob 注释应被读出");
+  }
+  const lum = new Float32Array([2, 2, 2, 20, 20, 20, 0.25, 0.25, 0.25]);
+  const avg = logAverage(lum);
+  const expectAvg = Math.exp((Math.log(2) + Math.log(0.25)) / 2);
+  if (Math.abs(avg - expectAvg) > 1e-3) {
+    errors.push("自动曝光应保留壶身亮度、丢掉月亮，得到 " + avg.toFixed(3));
+  }
+  const spike = new Float32Array(24 * 24 * 3);
+  spike[(12 * 24 + 12) * 3] = 30;
+  spike[(12 * 24 + 12) * 3 + 1] = 30;
+  spike[(12 * 24 + 12) * 3 + 2] = 30;
+  const bloomed = applyBloom(spike, 24, 24, 1);
+  for (let i = 0; i < bloomed.length; i++) {
+    if (!Number.isFinite(bloomed[i])) {
+      errors.push("泛光出现非有限数");
+      break;
+    }
+  }
+  let maxB = 0;
+  let minB = 1e9;
+  for (let y = 10; y <= 14; y++) {
+    for (let x = 10; x <= 14; x++) {
+      const v = bloomed[(y * 24 + x) * 3];
+      if (v > maxB) maxB = v;
+      if (v < minB) minB = v;
+    }
+  }
+  if (!(maxB > minB + 1e-4)) errors.push("泛光贴回应随距离变化，不应是同一色块");
+  if (!(bloomed[(2 * 24 + 2) * 3] < minB)) errors.push("泛光应集中在高光附近");
+  if (Math.abs(DISPERSION_SHIFTS[2] - DISPERSION_SHIFTS[0]) < 0.08) {
+    errors.push("色散折射率差太小，轮廓上分不开");
+  }
+  const subject = new Float32Array(120 * 3);
+  for (let i = 0; i < 100; i++) subject[i * 3] = subject[i * 3 + 1] = subject[i * 3 + 2] = 0.08;
+  for (let i = 100; i < 120; i++) subject[i * 3] = subject[i * 3 + 1] = subject[i * 3 + 2] = 1.8;
+  const shown = 1.8 * chooseExposure(subject);
+  if (shown > 1.05) errors.push("亮部乘曝光后仍超过 1.05，壶身会被压平，得到 " + shown.toFixed(2));
   void tir;
   return errors;
 }
 
-export function logAverage(hdr) {
-  let sum = 0;
-  let n = 0;
-  for (let i = 0; i < hdr.length; i += 3) {
-    const y = hdr[i] * 0.2126 + hdr[i + 1] * 0.7152 + hdr[i + 2] * 0.0722;
-    if (y > 1e-4 && y < 1.25) {
-      sum += Math.log(y);
-      n++;
-    }
-  }
-  if (!n) return 0.05;
-  return Math.exp(sum / n);
-}
 
-export function exposureForKey(avg, key = 0.2) {
-  return key / Math.max(avg, 1e-4);
-}
-
-export function chooseExposure(hdr) {
-  const auto = exposureForKey(logAverage(hdr), 0.14);
-  return Math.min(0.62, Math.max(0.42, auto));
-}
-
-export function applyBloom(hdr, w, h, strength = 0.28) {
-  const dw = Math.max(8, w >> 2);
-  const dh = Math.max(8, h >> 2);
-  const small = new Float32Array(dw * dh * 3);
-  for (let y = 0; y < dh; y++) {
-    for (let x = 0; x < dw; x++) {
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      let c = 0;
-      const x0 = (x * w) / dw | 0;
-      const y0 = (y * h) / dh | 0;
-      const x1 = Math.min(w, (((x + 1) * w) / dw) | 0);
-      const y1 = Math.min(h, (((y + 1) * h) / dh) | 0);
-      for (let yy = y0; yy < y1; yy++) {
-        for (let xx = x0; xx < x1; xx++) {
-          const o = (yy * w + xx) * 3;
-          r += hdr[o];
-          g += hdr[o + 1];
-          b += hdr[o + 2];
-          c++;
-        }
-      }
-      const inv = 1 / Math.max(1, c);
-      const o = (y * dw + x) * 3;
-      const lr = r * inv;
-      const lg = g * inv;
-      const lb = b * inv;
-      const lum = lr * 0.2126 + lg * 0.7152 + lb * 0.0722;
-      const k = Math.max(0, lum - 0.85) / Math.max(lum, 1e-4);
-      small[o] = lr * k;
-      small[o + 1] = lg * k;
-      small[o + 2] = lb * k;
-    }
-  }
-  blur3(small, dw, dh);
-  blur3(small, dw, dh);
-  const out = new Float32Array(hdr.length);
-  out.set(hdr);
-  for (let y = 0; y < h; y++) {
-    const sy = Math.min(dh - 1, ((y * dh) / h) | 0);
-    for (let x = 0; x < w; x++) {
-      const sx = Math.min(dw - 1, ((x * dw) / w) | 0);
-      const s = (sy * dw + sx) * 3;
-      const o = (y * w + x) * 3;
-      out[o] += small[s] * strength;
-      out[o + 1] += small[s + 1] * strength;
-      out[o + 2] += small[s + 2] * strength;
-    }
-  }
-  return out;
-}
-
-// 均匀 4096 格直接取整，暗部会差到 5 级。按下标的平方存 8 位结果，暗部更密，量化后只差 0 或 1。
-const GAMMA_LUT_N = 4096;
-const gammaByte = new Uint8Array(GAMMA_LUT_N + 1);
-{
-  const gammaExp = 1 / 2.2;
-  for (let i = 0; i <= GAMMA_LUT_N; i++) {
-    const u = i / GAMMA_LUT_N;
-    gammaByte[i] = clamp255(Math.pow(u * u, gammaExp) * 255);
-  }
-}
-
-function gammaByteOf(x) {
-  if (x <= 0) return 0;
-  if (x >= 1) return 255;
-  const t = Math.sqrt(x) * GAMMA_LUT_N;
-  return gammaByte[t < GAMMA_LUT_N ? t | 0 : GAMMA_LUT_N];
-}
-
-export function tonemap(hdr, w, h, exposure, mode, reuse) {
-  const rgba = reuse && reuse.length === w * h * 4 ? reuse : new Uint8ClampedArray(w * h * 4);
-  const debug = mode && mode !== "color";
-  for (let y = 0; y < h; y++) {
-    const v = (y / h - 0.5) * 2;
-    for (let x = 0; x < w; x++) {
-      const u = (x / w - 0.5) * 2;
-      const vig = debug ? 1 : 1 - 0.18 * (u * u + v * v);
-      const o = (y * w + x) * 3;
-      const d = o + (y * w + x);
-      let r = hdr[o];
-      let g = hdr[o + 1];
-      let b = hdr[o + 2];
-      if (!debug) {
-        r = aces(Math.max(0, r * exposure * vig));
-        g = aces(Math.max(0, g * exposure * vig));
-        b = aces(Math.max(0, b * exposure * vig));
-        rgba[d] = gammaByteOf(r);
-        rgba[d + 1] = gammaByteOf(g);
-        rgba[d + 2] = gammaByteOf(b);
-        rgba[d + 3] = 255;
-        continue;
-      }
-      rgba[d] = clamp255(r * 255);
-      rgba[d + 1] = clamp255(g * 255);
-      rgba[d + 2] = clamp255(b * 255);
-      rgba[d + 3] = 255;
-    }
-  }
-  return rgba;
-}
-
-function blur3(buf, w, h) {
-  const tmp = new Float32Array(buf.length);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      for (let k = -1; k <= 1; k++) {
-        const xx = Math.min(w - 1, Math.max(0, x + k));
-        const o = (y * w + xx) * 3;
-        const weight = k === 0 ? 0.5 : 0.25;
-        r += buf[o] * weight;
-        g += buf[o + 1] * weight;
-        b += buf[o + 2] * weight;
-      }
-      const o = (y * w + x) * 3;
-      tmp[o] = r;
-      tmp[o + 1] = g;
-      tmp[o + 2] = b;
-    }
-  }
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      for (let k = -1; k <= 1; k++) {
-        const yy = Math.min(h - 1, Math.max(0, y + k));
-        const o = (yy * w + x) * 3;
-        const weight = k === 0 ? 0.5 : 0.25;
-        r += tmp[o] * weight;
-        g += tmp[o + 1] * weight;
-        b += tmp[o + 2] * weight;
-      }
-      const o = (y * w + x) * 3;
-      buf[o] = r;
-      buf[o + 1] = g;
-      buf[o + 2] = b;
-    }
-  }
-}
-
-function aces(x) {
-  const a = 2.51;
-  const b = 0.03;
-  const c = 2.43;
-  const d = 0.59;
-  const e = 0.14;
-  return clamp01((x * (a * x + b)) / (x * (c * x + d) + e));
-}
-
-function clamp01(v) {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
-}
-
-function clamp255(v) {
-  return v < 0 ? 0 : v > 255 ? 255 : v | 0;
-}
-
+/**
+ * 由眼睛和注视点搭相机坐标系。
+ * forward 指向目标。right 用世界上方向和后向量叉乘，up 再由后向量和 right 叉乘，俯仰时不会翻滚。
+ * tan 是垂直半视场角的正切，像素偏移会乘上它。
+ * @param {object} job 含 eye、target、fov、aperture、focus
+ * @returns {object} eye、right、up、forward、tan、aperture、focus
+ */
 function cameraFromJob(job) {
   const eye = job.eye;
   const target = job.target;
@@ -854,6 +860,18 @@ function cameraFromJob(job) {
   };
 }
 
+/**
+ * 生成一条主射线。像素中心是 (px+0.5, py+0.5)，屏幕 y 向下。
+ * jx、jy 是像素内偏移，大约在 ±0.5，精修时来自 Halton，用来抖动抗锯齿。
+ * 光圈为 0 时原点就在眼睛，方向穿过该像素，这是针孔相机。
+ * 光圈拉开后，在透镜圆盘上按面积均匀取样（半径取随机数的平方根），射线改去打焦平面上的同一个点。
+ * 焦平面沿光轴的距离是 focus，所以静物仍清楚，近处和后墙变虚。
+ * @param {number} aperture 透镜半径。预览传入 0
+ * @param {Function|null} rng 只在薄透镜取样时使用
+ * @param {number} jx 像素内水平抖动
+ * @param {number} jy 像素内垂直抖动
+ * @returns {{ox:number,oy:number,oz:number,dx:number,dy:number,dz:number}}
+ */
 function cameraRay(px, py, imageW, imageH, cam, aperture, rng, jx, jy) {
   const aspect = imageW / imageH;
   const u = ((px + 0.5 + jx) / imageW) * 2 - 1;
@@ -894,6 +912,11 @@ function cameraRay(px, py, imageW, imageH, cam, aperture, rng, jx, jy) {
   return { ox, oy, oz, dx, dy, dz };
 }
 
+/**
+ * 镜面反射方向 R = I − 2 (I·N) N。
+ * I 是射向表面的单位方向，N 要朝向入射的那一侧。返回前再归一化一次，避免斜向时的舍入误差。
+ * @returns {number[]} 单位方向
+ */
 function reflectDir(dx, dy, dz, nx, ny, nz) {
   const d = dx * nx + dy * ny + dz * nz;
   const rx = dx - 2 * d * nx;
@@ -903,6 +926,15 @@ function reflectDir(dx, dy, dz, nx, ny, nz) {
   return [rx / l, ry / l, rz / l];
 }
 
+/**
+ * 按 Snell 定律求透射方向。η = ηi / ηt，k = 1 − η² (1 − cos²θ)。
+ * k < 0 表示入射角已经超过临界角，返回 null。调用方看到 null 就只保留反射，这是全内反射。
+ * 若法线背对射线，这里同时翻转法线和两侧折射率，避免漏翻一次就进错介质。
+ * 透射方向 T = η I + (η cosθi − cosθt) N。
+ * @param {number} etaI 入射侧折射率
+ * @param {number} etaT 透射侧折射率
+ * @returns {number[]|null} 单位透射方向。全内反射时为 null
+ */
 function refractDir(dx, dy, dz, nx, ny, nz, etaI, etaT) {
   let cosi = -(dx * nx + dy * ny + dz * nz);
   let nnx = nx;
@@ -929,6 +961,15 @@ function refractDir(dx, dy, dz, nx, ny, nz, etaI, etaT) {
   return [rx / l, ry / l, rz / l];
 }
 
+/**
+ * 电介质的菲涅尔反射比。由入射角余弦和两侧折射率计算 Rs、Rp，再取平均。
+ * 空气射向折射率 1.5 的玻璃，正入射大约是 0.04。透射角的 sin² 达到 1 时返回 1，与全内反射一致。
+ * 金属不走这里，金属用 Schlick，基底颜色就是反照率。
+ * @param {number} cosi 法线与视线夹角的余弦，范围折到 0–1
+ * @param {number} etaI 入射侧折射率
+ * @param {number} etaT 透射侧折射率
+ * @returns {number} 反射比，0 到 1
+ */
 function fresnel(cosi, etaI, etaT) {
   const c = clamp01(cosi);
   const sin2 = (etaI / etaT) * (etaI / etaT) * (1 - c * c);
@@ -939,24 +980,13 @@ function fresnel(cosi, etaI, etaT) {
   return 0.5 * (rs * rs + rp * rp);
 }
 
-function jitterCone(dx, dy, dz, roughness, rng) {
-  const maxAngle = roughness * roughness * 1.4;
-  const r1 = rng();
-  const r2 = rng();
-  const cosT = 1 - r1 * (1 - Math.cos(maxAngle));
-  const sinT = Math.sqrt(Math.max(0, 1 - cosT * cosT));
-  const phi = r2 * Math.PI * 2;
-  const frame = tangentFrame(dx, dy, dz);
-  const lx = Math.cos(phi) * sinT;
-  const ly = Math.sin(phi) * sinT;
-  const lz = cosT;
-  const rx = frame[0] * lx + frame[3] * ly + dx * lz;
-  const ry = frame[1] * lx + frame[4] * ly + dy * lz;
-  const rz = frame[2] * lx + frame[5] * ly + dz * lz;
-  const l = Math.hypot(rx, ry, rz) || 1;
-  return [rx / l, ry / l, rz / l];
-}
-
+/**
+ * 在法线这一侧按余弦加权取一个方向（Malley 方法）。
+ * 先在单位圆盘上均匀取样，再投到半球上，概率密度是 cosθ / π。
+ * Lambert 的 brdf 带 1/π，和这个密度、几何余弦约掉之后，间接光只乘反照率和 kd。
+ * @param {Function} rng 返回 [0, 1)
+ * @returns {number[]} 单位方向
+ */
 function cosineDir(nx, ny, nz, rng) {
   const r1 = rng();
   const r2 = rng();
@@ -973,6 +1003,10 @@ function cosineDir(nx, ny, nz, rng) {
   return [dx / l, dy / l, dz / l];
 }
 
+/**
+ * 给单位法线配一对切线，组成右手系。法线接近世界 Y 轴时改用 X 轴做辅助，避免叉乘变成零。
+ * @returns {number[]} [tx, ty, tz, bx, by, bz]
+ */
 function tangentFrame(nx, ny, nz) {
   const ax = Math.abs(ny) < 0.9 ? 0 : 1;
   const ay = Math.abs(ny) < 0.9 ? 1 : 0;
@@ -990,18 +1024,66 @@ function tangentFrame(nx, ny, nz) {
   return [tx, ty, tz, bx, by, bz];
 }
 
+/**
+ * 把射线原点沿法线推出表面，避免下一步求交立刻命中自己。
+ * sign 为正时朝法线方向，用于反射和阴影。为负时朝面内，用于折射进入介质。
+ * @param {number} [eps=0.003] 推出距离。阴影在网格上会换成 shadowBasis 算出来的值
+ * @returns {number[]} 新原点
+ */
 function offset(px, py, pz, nx, ny, nz, sign, eps = 0.003) {
   const e = eps * sign;
   return [px + nx * e, py + ny * e, pz + nz * e];
 }
 
+/**
+ * 决定阴影射线沿哪条法线推、推多远。
+ * 解析曲面（球、圆柱、盒）沿着色法线推 0.0045 就够。
+ * 网格的着色法线是三个顶点插值来的，和三角面不在一个平面上。顺着着色法线推，起点常常仍在三角形内侧，
+ * 下一次求交马上打到自己，壶身上就是一块黑斑。所以网格改沿叉乘得到的几何法线往外推。
+ * 着色法线和几何法线越不一致，说明这里弯得越厉害，偏移从 0.0032 增加到至多 0.016。
+ * 上限留在壶嘴末端半径以下，避免把细管整个推到自身外面，影子脱开。
+ * @param {number} nx 已翻到朝向光线来向的着色法线
+ * @param {object} rec 网格命中时带有 gnx、gny、gnz
+ * @returns {{nx:number,ny:number,nz:number,bias:number}}
+ */
+function shadowBasis(nx, ny, nz, rec) {
+  if (rec.prim !== "mesh") return { nx, ny, nz, bias: 0.0045 };
+  let gx = rec.gnx;
+  let gy = rec.gny;
+  let gz = rec.gnz;
+  const glen = gx * gx + gy * gy + gz * gz;
+  if (!Number.isFinite(glen) || glen < 1e-8) return { nx, ny, nz, bias: 0.006 };
+  if (gx * nx + gy * ny + gz * nz < 0) {
+    gx = -gx;
+    gy = -gy;
+    gz = -gz;
+  }
+  const align = Math.min(1, Math.abs(gx * nx + gy * ny + gz * nz));
+  const bias = Math.min(0.016, 0.0032 + 0.014 * (1 - align));
+  return { nx: gx, ny: gy, nz: gz, bias };
+}
+
+/**
+ * 由像素坐标、采样序号和盐值生成 32 位种子。同一个像素的同一次采样始终得到同一条随机序列，画面不会每帧乱跳。
+ * @returns {number}
+ */
 function hashSeed(x, y, s, salt) {
   let h = (Math.imul(x + 1, 374761393) + Math.imul(y + 1, 668265263) + Math.imul(s + 1, 1440672751) + salt * 17) >>> 0;
   h = Math.imul(h ^ (h >>> 13), 1274126177);
   return (h ^ (h >>> 16)) >>> 0;
 }
 
+/**
+ * Mulberry32。给一个整数种子，返回每次调用产生 [0, 1) 的函数。
+ * 间接光和薄透镜用它。像素抖动和灯采样在精修时改走 Halton。
+ * @param {number} a 种子
+ * @returns {Function}
+ */
 function mulberry32(a) {
+  /**
+   * 闭包保住种子。每调用一次把状态推进一拍，返回 [0, 1)。
+   * @returns {number}
+   */
   return function rng() {
     a |= 0;
     a = (a + 0x6d2b79f5) | 0;
@@ -1011,14 +1093,24 @@ function mulberry32(a) {
   };
 }
 
+/**
+ * 二维哈希，结果落在 [0, 1)。用于地砖的轻微色差，以及天空格点里星星的取舍和位置。
+ * @returns {number}
+ */
 function hash2(x, y) {
   const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
   return s - Math.floor(s);
 }
 
 const QMC_PRIMES = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29];
-const qmc = { on: false, light: 0, u: new Float64Array(10) };
 
+/**
+ * 进制反转。把 n 按 base 进制写下再倒过来，得到 Halton 序列的一维坐标。
+ * 低差异序列比纯随机更均匀，同样 12 次采样时锯齿和软阴影噪声更小。
+ * @param {number} base 互素的底，这里用前 10 个素数
+ * @param {number} n 序号，从 1 起，避开全 0
+ * @returns {number} [0, 1)
+ */
 function radicalInverse(base, n) {
   let inv = 0;
   let digit = 1;
@@ -1030,7 +1122,15 @@ function radicalInverse(base, n) {
   return inv;
 }
 
-function armQmc(sample, px, py) {
+/**
+ * 为这一个像素的这一次采样准备 10 个 Halton 维。
+ * 前两维给像素内抖动，接着给三盏灯各两维，最后两维给 GGX。
+ * 每个像素再加一个固定偏移（Cranley–Patterson），相邻像素不会取到序列里的同一个点。
+ * 状态写进调用方传来的 qmc，不放在模块顶上。
+ * @param {number} sample 从 0 开始的累积序号
+ * @param {{on:boolean,light:number,u:Float64Array}} qmc
+ */
+function armQmc(sample, px, py, qmc) {
   qmc.on = true;
   qmc.light = 0;
   const scramble = (px * 0.754877666 + py * 0.56984029) % 1;
@@ -1041,6 +1141,20 @@ function armQmc(sample, px, py) {
   }
 }
 
+/**
+ * 按 GGX 可见法线分布取一条反射方向。实现对应 Heitz 2018 的 VNDF 取样，不是在理想反射方向上均匀抖。
+ *
+ * 步骤：把视线按粗糙度拉进各向同性半球，在可见的单位圆盘上取样，再拉回原来的微表面法线，
+ * 最后把视线对这条半角向量做反射，得到出射方向。背对宏观法线或背对视线的样本丢掉。
+ * 调用方只乘菲涅尔。可见法线分布下，法线分布、几何项和采样密度大体相消，权重就是 F。
+ * alpha 传入前已经做了粗糙度的平方，和 Disney 的感知粗糙度一致。
+ *
+ * @param {number} vx 视线方向，从表面指向相机，要和 nx 同侧
+ * @param {number} alpha GGX 的 α，不是线性粗糙度
+ * @param {number} u1 第一个 [0,1) 随机数
+ * @param {number} u2 第二个 [0,1) 随机数
+ * @returns {number[]|null} 单位出射方向。样本无效时为 null，调用方退回理想反射
+ */
 function sampleGGXReflection(nx, ny, nz, vx, vy, vz, alpha, u1, u2) {
   const frame = tangentFrame(nx, ny, nz);
   const vlx = vx * frame[0] + vy * frame[1] + vz * frame[2];
@@ -1096,87 +1210,18 @@ function sampleGGXReflection(nx, ny, nz, vx, vy, vz, alpha, u1, u2) {
   return [Lx / len, Ly / len, Lz / len];
 }
 
-export function denoise(color, guide, w, h) {
-  const kernel = [1 / 16, 1 / 4, 3 / 8, 1 / 4, 1 / 16];
-  let src = new Float32Array(color);
-  let dst = new Float32Array(color.length);
-  for (let pass = 0; pass < 4; pass++) {
-    const step = 1 << pass;
-    const sigmaColor = 1.6 / (1 << pass);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const i = y * w + x;
-        const g = i * 8;
-        const cr = src[i * 3];
-        const cg = src[i * 3 + 1];
-        const cb = src[i * 3 + 2];
-        const nr = guide[g + 3];
-        const ng = guide[g + 4];
-        const nb = guide[g + 5];
-        const depth = guide[g + 6];
-        let sr = 0;
-        let sg = 0;
-        let sb = 0;
-        let sw = 0;
-        for (let ky = -2; ky <= 2; ky++) {
-          const yy = y + ky * step;
-          if (yy < 0 || yy >= h) continue;
-          const kwy = kernel[ky + 2];
-          for (let kx = -2; kx <= 2; kx++) {
-            const xx = x + kx * step;
-            if (xx < 0 || xx >= w) continue;
-            const j = yy * w + xx;
-            const q = j * 8;
-            const dnx = nr - guide[q + 3];
-            const dny = ng - guide[q + 4];
-            const dnz = nb - guide[q + 5];
-            const nd = dnx * dnx + dny * dny + dnz * dnz;
-            if (nd > 0.35) continue;
-            const dax = guide[g] - guide[q];
-            const day = guide[g + 1] - guide[q + 1];
-            const daz = guide[g + 2] - guide[q + 2];
-            const ad = dax * dax + day * day + daz * daz;
-            if (ad > 0.2) continue;
-            const dd = depth - guide[q + 6];
-            const depthScale = Math.max(0.08, depth * 0.12);
-            const wn = Math.exp(-nd / 0.08);
-            const wa = Math.exp(-ad / 0.04);
-            const wd = Math.exp(-(dd * dd) / (depthScale * depthScale));
-            let wc = 1;
-            const dr = cr - src[j * 3];
-            const dg = cg - src[j * 3 + 1];
-            const db = cb - src[j * 3 + 2];
-            const cd = dr * dr + dg * dg + db * db;
-            const shiny = guide[g + 7] > 0.5 || guide[q + 7] > 0.5;
-            if (shiny) wc = Math.exp(-cd / 0.015);
-            else if (pass > 0) wc = Math.exp(-cd / (sigmaColor * sigmaColor));
-            const weight = kwy * kernel[kx + 2] * wn * wa * wd * wc;
-            sr += src[j * 3] * weight;
-            sg += src[j * 3 + 1] * weight;
-            sb += src[j * 3 + 2] * weight;
-            sw += weight;
-          }
-        }
-        const inv = sw > 1e-6 ? 1 / sw : 0;
-        if (sw <= 1e-6) {
-          dst[i * 3] = cr;
-          dst[i * 3 + 1] = cg;
-          dst[i * 3 + 2] = cb;
-        } else {
-          dst[i * 3] = sr * inv;
-          dst[i * 3 + 1] = sg * inv;
-          dst[i * 3 + 2] = sb * inv;
-        }
-      }
-    }
-    const swap = src;
-    src = dst;
-    dst = swap;
-  }
-  return new Float32Array(src);
-}
 
-function sampleLight(light, kind, rng, settings) {
+/**
+ * 在一盏灯上取一个点，并带上该点的法线、辐射亮度和面积。
+ * 预览，或者勾了硬阴影时，取灯面中部的固定点，影子是硬边。窗户这一盏固定在纵向 0.55，不是几何正中。
+ * 精修且软阴影打开时，用 Halton（没有则用随机数）铺满灯面。面积光的贡献在 trace 里按
+ * (N·L)(−N灯·L) Area / (dist² + 0.12) 计算，分母里的 0.12 用来压住贴得很近时的火点。
+ * 窗户这盏灯的颜色只随高度取天光，不把月盘算进去。月盘是眼睛看见的图案，不是单独的光源。
+ * @param {object} light kind 为 "quad" 或 "window"
+ * @param {{on:boolean,light:number,u:Float64Array}} qmc
+ * @returns {object} 位置、法线、er/eg/eb、area
+ */
+function sampleLight(light, kind, rng, settings, qmc) {
   let u = 0.5;
   let v = 0.5;
   if (light.kind !== "quad") v = 0.55;
@@ -1222,12 +1267,25 @@ function sampleLight(light, kind, rng, settings) {
   };
 }
 
+/**
+ * 射线直接打到发光体时返回的线性颜色。吊灯用材质上的辐射亮度，后墙开口用窗户图案。
+ * 间接光那条线会在调用前被 missLight 截掉，不会走到这里再加一遍。
+ * @param {object} rec
+ * @returns {number[]|null}
+ */
 function emissionOf(rec) {
   if (rec.role === "lamp") return [rec.mat.er, rec.mat.eg, rec.mat.eb];
   if (rec.role === "back") return windowView(rec.px, rec.py);
   return [0, 0, 0];
 }
 
+/**
+ * 眼睛（或反射、折射）看见窗户时的颜色。坐标落在窗框外返回 null，后墙就保持灰泥。
+ * 里面是竖直的黄昏渐变、一轮有半径的月亮、月晕，以及位置固定的星。星用光滑衰减，抖动采样时不会整格跳亮。
+ * @param {number} x 世界坐标
+ * @param {number} y 世界坐标
+ * @returns {number[]|null} 线性 RGB
+ */
 function windowView(x, y) {
   const u = (x - WIN.x0) / (WIN.x1 - WIN.x0);
   const v = (y - WIN.y0) / (WIN.y1 - WIN.y0);
@@ -1258,19 +1316,32 @@ function windowView(x, y) {
   ];
   for (let i = 0; i < stars.length; i++) {
     const d = (u - stars[i][0]) ** 2 + (v - stars[i][1]) ** 2;
-    const s = Math.exp(-d * 14000);
-    r += s * 8;
-    g += s * 8.5;
-    b += s * 10;
+    const core = Math.exp(-d * 8000);
+    const halo = Math.exp(-d * 900);
+    r += core * 6.5 + halo * 0.45;
+    g += core * 7.0 + halo * 0.5;
+    b += core * 8.2 + halo * 0.7;
   }
   return [r, g, b];
 }
 
+/**
+ * 窗户作为面积光时的辐射亮度。只用天光渐变，不包含月亮和星星。
+ * 这样房间被整扇窗照亮，地上不会多出一个月盘形状的影子。
+ * @param {number} u 窗面上的横向参数，0 到 1
+ * @param {number} v 纵向参数，0 在窗台，1 在窗顶
+ * @returns {number[]}
+ */
 function windowDiffuse(u, v) {
   const sky = skyGradient(v);
   return [sky[0] * 0.38, sky[1] * 0.38, sky[2] * 0.38];
 }
 
+/**
+ * 窗外天空的竖直渐变。v 靠近 0 是暖色地平线，靠近 1 是冷色天顶。
+ * @param {number} v 0 到 1
+ * @returns {number[]}
+ */
 function skyGradient(v) {
   const t = smoothstep(0.02, 0.62, v);
   const hr = 1.15;
@@ -1282,6 +1353,13 @@ function skyGradient(v) {
   return [hr + (zr - hr) * t, hg + (zg - hg) * t, hb + (zb - hb) * t];
 }
 
+/**
+ * 射线没有打到任何几何时的颜色：地平线、天顶、一颗按方向摆放的月亮，以及稀疏的星。
+ * 房间是封上的，主射线通常打到墙或窗户，很少走到这里。镜子和玻璃的反射线漏出房间时会看见它。
+ * 窗户上的月亮是另一套，画在窗平面的 UV 上，两者不要混成同一盏灯。
+ * @param {number} dx 单位方向
+ * @returns {number[]}
+ */
 function skyColor(dx, dy, dz) {
   const up = clamp01(dy * 0.5 + 0.5);
   const horizon = [0.55, 0.28, 0.16];
@@ -1305,24 +1383,65 @@ function skyColor(dx, dy, dz) {
     g += corona * 1.4;
     b += corona * 1.1;
   }
-  if (dy > 0.2) {
-    const sx = Math.floor(dx * 48);
-    const sy = Math.floor(dy * 48);
-    const sz = Math.floor(dz * 48);
-    if (hash2(sx * 17 + sz, sy * 13) > 0.993) {
-      r += 2.4;
-      g += 2.5;
-      b += 2.8;
-    }
+  if (dy > 0.15) {
+    const s = skyStars(dx, dy, dz);
+    r += s * 3.2;
+    g += s * 3.4;
+    b += s * 3.8;
   }
   return [r, g, b];
 }
 
+/**
+ * 在方向格点里放星星。每格最多一颗，位置由哈希固定，亮度随角距离光滑下降。
+ * 抖动抗锯齿时同一颗星留在原地，不会因为样本落到格内不同位置而整格忽明忽暗。
+ * @returns {number} 这一方向上要加的星光强度
+ */
+function skyStars(dx, dy, dz) {
+  const scale = 36;
+  const cx = Math.floor(dx * scale);
+  const cy = Math.floor(dy * scale);
+  const cz = Math.floor(dz * scale);
+  let add = 0;
+  for (let ix = -1; ix <= 1; ix++) {
+    for (let iy = -1; iy <= 1; iy++) {
+      for (let iz = -1; iz <= 1; iz++) {
+        const hx = cx + ix;
+        const hy = cy + iy;
+        const hz = cz + iz;
+        const chance = hash2(hx * 17.1 + hz * 0.7, hy * 13.3);
+        if (chance < 0.992) continue;
+        const jx = hash2(hx + 2.2, hy + hz);
+        const jy = hash2(hy + 4.4, hz + hx);
+        const jz = hash2(hz + 6.6, hx + hy);
+        const px = (hx + jx) / scale;
+        const py = (hy + jy) / scale;
+        const pz = (hz + jz) / scale;
+        const pl = Math.hypot(px, py, pz) || 1;
+        const cos = (dx * px + dy * py + dz * pz) / pl;
+        const ang = Math.max(0, 1 - cos);
+        add += Math.exp(-ang * 12000) * (0.55 + chance);
+      }
+    }
+  }
+  return add;
+}
+
+/**
+ * Hermite 平滑阶跃。x 在 a 以下为 0，b 以上为 1，中间是 3t² − 2t³。
+ * @returns {number}
+ */
 function smoothstep(a, b, x) {
   const t = clamp01((x - a) / (b - a));
   return t * t * (3 - 2 * t);
 }
 
+/**
+ * 这个命中点的反照率。地面、左墙和后墙有自己的程序化图案，其余用材质颜色。
+ * settings 目前不改变颜色，留在签名里是为了和调用点一致。
+ * @param {object} rec
+ * @returns {number[]}
+ */
 function albedoOf(rec, settings) {
   const mat = rec.mat;
   if (rec.role === "floor") return floorAlbedo(rec.px, rec.pz);
@@ -1331,6 +1450,11 @@ function albedoOf(rec, settings) {
   return [mat.ar, mat.ag, mat.ab];
 }
 
+/**
+ * 棋盘地砖。世界坐标按 0.96 分格，相邻格切换深浅石色，格边 0.018 是灰缝。
+ * 每块砖再加一点哈希和正弦石纹，避免整块死色。
+ * @returns {number[]}
+ */
 function floorAlbedo(x, z) {
   const S = 0.96;
   const gx = x / S;
@@ -1348,6 +1472,10 @@ function floorAlbedo(x, z) {
   return [base + vein, base * 0.97 + vein, base * 0.9];
 }
 
+/**
+ * 左墙那面嵌镜的玻璃区域，不含木框。命中左墙且落在这里时，trace 会把材质换成金属镜。
+ * @returns {boolean}
+ */
 function mirrorInterior(y, z) {
   const z0 = 0.05;
   const z1 = 1.42;
@@ -1357,6 +1485,11 @@ function mirrorInterior(y, z) {
   return z > z0 + border && z < z1 - border && y > y0 + border && y < y1 - border;
 }
 
+/**
+ * 左墙的反照率：墙面、木框、镜面玻璃三块。镜面本身几乎是白的，反射行为由金属材质决定。
+ * @param {object} mat 墙漆材质，框外的墙用它的颜色
+ * @returns {number[]}
+ */
 function leftWall(y, z, mat) {
   const z0 = 0.05;
   const z1 = 1.42;
@@ -1374,10 +1507,17 @@ function leftWall(y, z, mat) {
 
 const WIN = { x0: -0.82, x1: 0.98, y0: 0.36, y1: 1.92, z: -1.62 };
 
+/**
+ * 组装夜窗。六面墙、三颗球、石座、窗框、吊灯、补光、立镜，再加上茶壶网格。
+ * 场景由这些数字直接描述，不读外部场景文件。灯表的顺序是吊灯、补光、窗户。
+ * 立镜的法线按默认机位算过，反射线指向窗上的月亮。轨道转开之后，镜子里看到的东西会跟着变，这是对的。
+ * @param {string|null} objText
+ * @returns {object} 图元数组、灯、网格、镜子材质和统计
+ */
 function buildScene(objText) {
   const ceramic = matOpaque({
-    ar: 0.74, ag: 0.71, ab: 0.64,
-    kd: 0.94, ks: 0.26, ka: 0.04, shininess: 42, roughness: 0.38, reflect: 0.32,
+    ar: 0.56, ag: 0.54, ab: 0.50,
+    kd: 0.7, ks: 0.9, ka: 0.05, shininess: 160, roughness: 0.08, reflect: 0.12,
   });
   const stone = matOpaque({
     ar: 0.45, ag: 0.42, ab: 0.37,
@@ -1401,7 +1541,7 @@ function buildScene(objText) {
   });
   const floor = matOpaque({
     ar: 0.1, ag: 0.1, ab: 0.1,
-    kd: 0.7, ks: 0.12, ka: 0.02, shininess: 28, roughness: 0.28, reflect: 0.72,
+    kd: 0.7, ks: 0.28, ka: 0.025, shininess: 72, roughness: 0.2, reflect: 0.72,
   });
   const wood = matOpaque({
     ar: 0.32, ag: 0.17, ab: 0.08,
@@ -1436,7 +1576,7 @@ function buildScene(objText) {
     const loaded = parseOBJ(objText);
     if (loaded.count > 100) {
       teapot = loaded;
-      teapotSource = "teapot.obj";
+      teapotSource = loaded.knobLocal ? "teapot.obj" : "外部 OBJ";
     }
   }
   if (!teapot) teapot = buildTeapot();
@@ -1447,14 +1587,17 @@ function buildScene(objText) {
     sphere(-0.72, 0.27, 0.22, 0.26, crystal, "crystal"),
     sphere(0.34, 0.125, 0.58, 0.12, ruby, "ruby"),
     sphere(0.78, 0.19, -0.42, 0.18, gold, "gold"),
-    sphere(teapot.knob[0], teapot.knob[1], teapot.knob[2], 0.046, ceramic, "knob"),
   ];
+  if (teapot.knob) {
+    spheres.push(sphere(teapot.knob[0], teapot.knob[1], teapot.knob[2], 0.046, ceramic, "knob"));
+  }
   const cylinders = [cylinder(-0.02, -0.02, 0.42, 0, pedY, stone, "pedestal")];
   const boxes = windowFrames(wood);
   const lamp = makeLamp(lampEmit);
   const fillEmit = { er: 4.2, eg: 4.0, eb: 3.6 };
   const fill = makeQuad(0.15, 2.28, 1.55, 0.05, -0.86, -0.5, 0.85, 0.55, emissiveMat(fillEmit), "fill", true);
-  const standing = makeQuad(1.15, 0.58, 0.05, -0.72, 0.0, 0.69, 0.28, 0.48, mirrorMat, "mirror", false);
+  // 法线是默认机位射到镜心、再反射向窗上月亮的角平分线。立镜里应看见天，而不是身后的暗墙。
+  const standing = makeQuad(1.22, 0.82, 0.16, -0.86, 0.38, 0.34, 0.24, 0.38, mirrorMat, "mirror", false);
   const quads = [lamp.quad, fill.quad, standing.quad];
   const lights = [
     lamp.light,
@@ -1490,26 +1633,54 @@ function buildScene(objText) {
       planes: planes.length,
       source: teapotSource,
     },
-    leftMirror: mirrorMat,
   };
 }
 
+/**
+ * 把网格绕 Y 轴旋转、缩放，再放到石座上，最后建 BVH。
+ * 茶壶本地高度大约 1.3，scale 0.64 是按这个尺寸调的，夜窗取景不动。
+ * 外部模型（例如兔子）包围盒差得很远时，才缩放到高度 1.3 并在水平方向居中。
+ * 法线只做同样的旋转，均匀缩放不改变单位长度。壶钮若在 OBJ 注释里，用同一变换放到盖顶。
+ * @param {object} teapot parseOBJ 或 buildTeapot 的结果，会被就地修改
+ * @param {number} rot 绕 Y 轴的弧度
+ */
 function placeMesh(teapot, scale, y0, x, z, rot) {
   const cos = Math.cos(rot);
   const sin = Math.sin(rot);
   const pos = teapot.positions;
   const nrm = teapot.normals;
+  let minX = 1e9;
+  let maxX = -1e9;
+  let minY0 = 1e9;
+  let maxY0 = -1e9;
+  let minZ = 1e9;
+  let maxZ = -1e9;
+  for (let i = 0; i < pos.length; i += 3) {
+    minX = Math.min(minX, pos[i]);
+    maxX = Math.max(maxX, pos[i]);
+    minY0 = Math.min(minY0, pos[i + 1]);
+    maxY0 = Math.max(maxY0, pos[i + 1]);
+    minZ = Math.min(minZ, pos[i + 2]);
+    maxZ = Math.max(maxZ, pos[i + 2]);
+  }
+  const height = maxY0 - minY0;
+  // 茶壶本地高度大约 1.3，0.64 是按这个尺寸调的。外部网格差很远时才缩放到同一高度并居中，夜窗本身不动。
+  const designed = 1.3;
+  const fit = height > 1e-8 && (height < designed * 0.5 || height > designed * 2) ? designed / height : 1;
+  const cx = fit === 1 ? 0 : (minX + maxX) * 0.5;
+  const cz = fit === 1 ? 0 : (minZ + maxZ) * 0.5;
+  const s = scale * fit;
   let minY = 1e9;
   const tmp = new Float32Array(pos.length);
   for (let i = 0; i < pos.length; i += 3) {
-    const px = pos[i];
+    const px = pos[i] - cx;
     const py = pos[i + 1];
-    const pz = pos[i + 2];
+    const pz = pos[i + 2] - cz;
     const rx = px * cos + pz * sin;
     const rz = -px * sin + pz * cos;
-    tmp[i] = rx * scale;
-    tmp[i + 1] = py * scale;
-    tmp[i + 2] = rz * scale;
+    tmp[i] = rx * s;
+    tmp[i + 1] = py * s;
+    tmp[i + 2] = rz * s;
     if (tmp[i + 1] < minY) minY = tmp[i + 1];
     const nx = nrm[i];
     const ny = nrm[i + 1];
@@ -1526,12 +1697,21 @@ function placeMesh(teapot, scale, y0, x, z, rot) {
     pos[i + 2] = tmp[i + 2] + z;
   }
   const k = teapot.knobLocal;
-  const kx = k[0] * cos + k[2] * sin;
-  const kz = -k[0] * sin + k[2] * cos;
-  teapot.knob = [kx * scale + x, k[1] * scale - minY + y0, kz * scale + z];
+  if (k) {
+    const kx = (k[0] - cx) * cos + (k[2] - cz) * sin;
+    const kz = -(k[0] - cx) * sin + (k[2] - cz) * cos;
+    teapot.knob = [kx * s + x, k[1] * s - minY + y0, kz * s + z];
+  } else {
+    teapot.knob = null;
+  }
   teapot.mesh = buildBVH(teapot.positions, teapot.normals, teapot.indices, teapot.mat);
 }
 
+/**
+ * 窗户四周的四根木框，每根是一个轴对齐盒子。开口本身不是几何，而是后墙平面上的一块发光区域。
+ * @param {object} wood 木材材质
+ * @returns {object[]}
+ */
 function windowFrames(wood) {
   const x0 = WIN.x0;
   const x1 = WIN.x1;
@@ -1548,6 +1728,11 @@ function windowFrames(wood) {
   ];
 }
 
+/**
+ * 发光材质。被射线直接看见时返回 er/eg/eb，不参与漫反射和高光。
+ * @param {{er:number,eg:number,eb:number}} emit
+ * @returns {object}
+ */
 function emissiveMat(emit) {
   return {
     kind: "emissive",
@@ -1567,6 +1752,14 @@ function emissiveMat(emit) {
   };
 }
 
+/**
+ * 以中心、法线和半宽半高做一个四边形。切向在运行时由法线叉出来。
+ * emissive 为真时同时生成一盏矩形面积光，采样点用角点加上两条边向量。
+ * @param {number} hu 第一个切向的半长
+ * @param {number} hv 第二个切向的半长
+ * @param {boolean} emissive 既是可见发光片，也进灯表
+ * @returns {{quad:object,light:object|null}}
+ */
 function makeQuad(cx, cy, cz, nx, ny, nz, hu, hv, mat, role, emissive) {
   const nl = Math.hypot(nx, ny, nz) || 1;
   const nxx = nx / nl;
@@ -1625,6 +1818,12 @@ function makeQuad(cx, cy, cz, nx, ny, nz, hu, hv, mat, role, emissive) {
   return { quad, light };
 }
 
+/**
+ * 吊灯。位置在房间左前上方，法线朝下朝静物，是一块倾斜的矩形面积光。
+ * 边向量由一条参考轴去掉法线分量得到，保证灯面矩形贴在法线平面上。
+ * @param {{er:number,eg:number,eb:number}} emit
+ * @returns {{quad:object,light:object}}
+ */
 function makeLamp(emit) {
   const cx = -1.05;
   const cy = 1.78;
@@ -1685,8 +1884,6 @@ function makeLamp(emit) {
     x0: cx - ux * hu - vx * hv,
     y0: cy - uy * hu - vy * hv,
     z0: cz - uz * hu - vz * hv,
-    cornerU: ux * hu * 2,
-    cornerV: vx * hv * 2,
     ux: ux * hu * 2,
     uy: uy * hu * 2,
     uz: uz * hu * 2,
@@ -1704,22 +1901,44 @@ function makeLamp(emit) {
   return { quad, light };
 }
 
+/**
+ * 平面 N·P = w。法线应朝向房间内侧，求交只打正面。
+ * @returns {object}
+ */
 function plane(nx, ny, nz, w, mat, role) {
   return { nx, ny, nz, w, mat, role };
 }
 
+/**
+ * 球心和半径。法线在求交时按 (P − C) / r 计算，朝外。
+ * @returns {object}
+ */
 function sphere(x, y, z, r, mat, role) {
   return { x, y, z, r, mat, role };
 }
 
+/**
+ * 竖直圆柱，含 y0 和 y1 两个盖。石座用它。
+ * @returns {object}
+ */
 function cylinder(x, z, r, y0, y1, mat, role) {
   return { x, z, r, y0, y1, mat, role };
 }
 
+/**
+ * 轴对齐盒子，六个面都参与求交。窗框用它。
+ * @returns {object}
+ */
 function box(x0, x1, y0, y1, z0, z1, mat, role) {
   return { x0, x1, y0, y1, z0, z1, mat, role };
 }
 
+/**
+ * 不透明绝缘体。保留 kd、ks、ka、shininess，供 Blinn–Phong 使用。
+ * reflect 再乘到菲涅尔上，陶瓷是 0.12，所以掠射也不会变成镜子。
+ * @param {object} o 反照率、光照系数、粗糙度、reflect
+ * @returns {object}
+ */
 function matOpaque(o) {
   return {
     kind: "opaque",
@@ -1728,6 +1947,12 @@ function matOpaque(o) {
   };
 }
 
+/**
+ * 金属。kd 和 ks 都是 0，颜色只来自 Schlick 反射和很少的环境项。
+ * roughness 会先平方再送进 GGX。
+ * @param {{ar:number,ag:number,ab:number,roughness:number}} o
+ * @returns {object}
+ */
 function matMetal(o) {
   return {
     kind: "opaque",
@@ -1744,6 +1969,12 @@ function matMetal(o) {
   };
 }
 
+/**
+ * 玻璃。ior 是折射率，absorption 是 RGB 吸收系数，disperse 为真时进入界面拆三条光线。
+ * 水晶吸收很弱，红宝石的绿和蓝吸收强，所以透射和有色影子都偏红。
+ * @param {{ior:number,absorption:number[],disperse:boolean}} o
+ * @returns {object}
+ */
 function matGlass(o) {
   return {
     kind: "glass",
@@ -1763,13 +1994,25 @@ function matGlass(o) {
   };
 }
 
+/**
+ * 一份可反复填写的命中记录。trace 用一份，shadow 用另一份，避免阴影求交冲掉正在着色的表面。
+ * gnx/gny/gnz 只在三角网格上有意义，是三角形两条边的叉乘，未插值。
+ * @returns {object}
+ */
 function makeHit() {
   return {
     t: 0, px: 0, py: 0, pz: 0, nx: 0, ny: 0, nz: 0,
+    gnx: 0, gny: 0, gnz: 0,
     mat: null, role: "", emissive: false, prim: "",
   };
 }
 
+/**
+ * 竖直圆柱求交，侧面和上下盖都测，取 tMin 与 tMax 之间最近的一次。
+ * 侧面解 (dx²+dz²)t² + 2(ox xz·d xz)t + (|oxz|² − r²) = 0，再检查 y 是否夹在两盖之间。
+ * 盖是两个水平圆盘。侧面法线水平朝外，上盖法线 +Y，下盖法线 −Y。
+ * @returns {boolean}
+ */
 function hitCylinder(c, ox, oy, oz, dx, dy, dz, tMin, tMax, rec) {
   let best = tMax;
   let hit = false;
@@ -1837,6 +2080,12 @@ function hitCylinder(c, ox, oy, oz, dx, dy, dz, tMin, tMax, rec) {
   return true;
 }
 
+/**
+ * 轴对齐盒子的平板求交。每个轴上算进入和离开两个参数，三个轴的交集就是射线上的一段。
+ * 记录最后一次把进入参数推大的那个面，法线指向盒外：打到最小面为负轴，打到最大面为正轴。
+ * 射线起点在盒内时，若前方没有进入点，这里会错过。窗框从房间里看都是从外部打到的。
+ * @returns {boolean}
+ */
 function hitBox(b, ox, oy, oz, dx, dy, dz, tMin, tMax, rec) {
   let t0 = tMin;
   let t1 = tMax;
@@ -1884,6 +2133,11 @@ function hitBox(b, ox, oy, oz, dx, dy, dz, tMin, tMax, rec) {
   return true;
 }
 
+/**
+ * 四边形求交。先与所在平面求 t，只接受从正面来的射线，再把交点投到两条切向上，超出半宽半高就丢弃。
+ * 灯、补光和立镜都走这里。emissive 标记抄到 rec 上，trace 见到它就返回发光而不是着色。
+ * @returns {boolean}
+ */
 function hitQuad(q, ox, oy, oz, dx, dy, dz, tMin, tMax, rec) {
   const denom = q.nx * dx + q.ny * dy + q.nz * dz;
   if (denom > -1e-6) return false;
@@ -1910,608 +2164,4 @@ function hitQuad(q, ox, oy, oz, dx, dy, dz, tMin, tMax, rec) {
   rec.emissive = !!q.emissive;
   rec.prim = "quad";
   return true;
-}
-
-function hitMesh(mesh, ox, oy, oz, dx, dy, dz, tMin, tMax, rec) {
-  if (!mesh) return false;
-  const stack = mesh.stack;
-  let sp = 0;
-  stack[sp++] = mesh.root;
-  let hit = false;
-  const tris = mesh.tris;
-  const stride = 21;
-  while (sp) {
-    const node = stack[--sp];
-    if (!aabbHit(node, ox, oy, oz, dx, dy, dz, tMin, tMax)) continue;
-    if (node.leaf) {
-      for (let i = 0; i < node.count; i++) {
-        const o = (node.start + i) * stride;
-        const ax = tris[o];
-        const ay = tris[o + 1];
-        const az = tris[o + 2];
-        const e1x = tris[o + 3];
-        const e1y = tris[o + 4];
-        const e1z = tris[o + 5];
-        const e2x = tris[o + 6];
-        const e2y = tris[o + 7];
-        const e2z = tris[o + 8];
-        const pxv = dy * e2z - dz * e2y;
-        const pyv = dz * e2x - dx * e2z;
-        const pzv = dx * e2y - dy * e2x;
-        const det = e1x * pxv + e1y * pyv + e1z * pzv;
-        if (Math.abs(det) < 1e-9) continue;
-        const inv = 1 / det;
-        const tx = ox - ax;
-        const ty = oy - ay;
-        const tz = oz - az;
-        const u = (tx * pxv + ty * pyv + tz * pzv) * inv;
-        if (u < 0 || u > 1) continue;
-        const qx = ty * e1z - tz * e1y;
-        const qy = tz * e1x - tx * e1z;
-        const qz = tx * e1y - ty * e1x;
-        const v = (dx * qx + dy * qy + dz * qz) * inv;
-        if (v < 0 || u + v > 1) continue;
-        const t = (e2x * qx + e2y * qy + e2z * qz) * inv;
-        if (t > tMin && t < tMax) {
-          tMax = t;
-          const w0 = 1 - u - v;
-          const nx = tris[o + 9] * w0 + tris[o + 12] * u + tris[o + 15] * v;
-          const ny = tris[o + 10] * w0 + tris[o + 13] * u + tris[o + 16] * v;
-          const nz = tris[o + 11] * w0 + tris[o + 14] * u + tris[o + 17] * v;
-          const nl = Math.hypot(nx, ny, nz) || 1;
-          rec.t = t;
-          rec.px = ox + dx * t;
-          rec.py = oy + dy * t;
-          rec.pz = oz + dz * t;
-          rec.nx = nx / nl;
-          rec.ny = ny / nl;
-          rec.nz = nz / nl;
-          rec.mat = mesh.mat;
-          rec.role = "teapot";
-          rec.emissive = false;
-          rec.prim = "mesh";
-          hit = true;
-        }
-      }
-    } else {
-      stack[sp++] = node.left;
-      stack[sp++] = node.right;
-    }
-  }
-  return hit;
-}
-
-function aabbHit(node, ox, oy, oz, dx, dy, dz, tMin, tMax) {
-  let t0 = tMin;
-  let t1 = tMax;
-  const o = [ox, oy, oz];
-  const d = [dx, dy, dz];
-  for (let a = 0; a < 3; a++) {
-    const da = d[a];
-    if (Math.abs(da) < 1e-12) {
-      if (o[a] < node.min[a] || o[a] > node.max[a]) return false;
-      continue;
-    }
-    const inv = 1 / da;
-    let ta = (node.min[a] - o[a]) * inv;
-    let tb = (node.max[a] - o[a]) * inv;
-    if (ta > tb) {
-      const tmp = ta;
-      ta = tb;
-      tb = tmp;
-    }
-    t0 = Math.max(t0, ta);
-    t1 = Math.min(t1, tb);
-    if (t0 > t1) return false;
-  }
-  return true;
-}
-
-function buildBVH(positions, normals, indices, mat) {
-  const count = indices.length / 3;
-  const stride = 21;
-  const tris = new Float32Array(count * stride);
-  const items = new Array(count);
-  for (let i = 0; i < count; i++) {
-    const ia = indices[i * 3];
-    const ib = indices[i * 3 + 1];
-    const ic = indices[i * 3 + 2];
-    const a = ia * 3;
-    const b = ib * 3;
-    const c = ic * 3;
-    const ax = positions[a];
-    const ay = positions[a + 1];
-    const az = positions[a + 2];
-    const bx = positions[b];
-    const by = positions[b + 1];
-    const bz = positions[b + 2];
-    const cx = positions[c];
-    const cy = positions[c + 1];
-    const cz = positions[c + 2];
-    const o = i * stride;
-    tris[o] = ax;
-    tris[o + 1] = ay;
-    tris[o + 2] = az;
-    tris[o + 3] = bx - ax;
-    tris[o + 4] = by - ay;
-    tris[o + 5] = bz - az;
-    tris[o + 6] = cx - ax;
-    tris[o + 7] = cy - ay;
-    tris[o + 8] = cz - az;
-    tris[o + 9] = normals[a];
-    tris[o + 10] = normals[a + 1];
-    tris[o + 11] = normals[a + 2];
-    tris[o + 12] = normals[b];
-    tris[o + 13] = normals[b + 1];
-    tris[o + 14] = normals[b + 2];
-    tris[o + 15] = normals[c];
-    tris[o + 16] = normals[c + 1];
-    tris[o + 17] = normals[c + 2];
-    const min = [
-      Math.min(ax, bx, cx),
-      Math.min(ay, by, cy),
-      Math.min(az, bz, cz),
-    ];
-    const max = [
-      Math.max(ax, bx, cx),
-      Math.max(ay, by, cy),
-      Math.max(az, bz, cz),
-    ];
-    items[i] = {
-      index: i,
-      min,
-      max,
-      c: [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5],
-    };
-  }
-  const ordered = new Float32Array(tris.length);
-  let cursor = 0;
-  function emitRange(list) {
-    const start = cursor;
-    for (let i = 0; i < list.length; i++) {
-      const src = list[i].index * stride;
-      const dst = cursor * stride;
-      for (let k = 0; k < stride; k++) ordered[dst + k] = tris[src + k];
-      cursor++;
-    }
-    return start;
-  }
-  function boundsOf(list) {
-    const min = [1e9, 1e9, 1e9];
-    const max = [-1e9, -1e9, -1e9];
-    for (let i = 0; i < list.length; i++) {
-      for (let a = 0; a < 3; a++) {
-        min[a] = Math.min(min[a], list[i].min[a]);
-        max[a] = Math.max(max[a], list[i].max[a]);
-      }
-    }
-    return { min, max };
-  }
-  function split(list) {
-    const box = boundsOf(list);
-    if (list.length <= 4) {
-      const start = emitRange(list);
-      return { leaf: true, start, count: list.length, min: box.min, max: box.max };
-    }
-    const ext = [box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]];
-    let axis = 0;
-    if (ext[1] > ext[axis]) axis = 1;
-    if (ext[2] > ext[axis]) axis = 2;
-    list.sort((p, q) => p.c[axis] - q.c[axis]);
-    const mid = list.length >> 1;
-    const left = split(list.slice(0, mid));
-    const right = split(list.slice(mid));
-    return { leaf: false, left, right, min: box.min, max: box.max };
-  }
-  const root = split(items);
-  return { tris: ordered, root, mat, stack: new Array(64) };
-}
-
-export function parseOBJ(text) {
-  const vertices = [];
-  const normals = [];
-  const positions = [];
-  const outNormals = [];
-  const indices = [];
-  const welded = new Map();
-  const needsNormal = new Set();
-  function take(vi, ni) {
-    if (!Number.isFinite(vi) || vi === 0) return null;
-    if (vi < 0) vi = vertices.length + vi + 1;
-    if (ni < 0) ni = normals.length + ni + 1;
-    if (vi < 1 || vi > vertices.length) return null;
-    if (ni > normals.length) return null;
-    const key = vi + "/" + ni;
-    const existing = welded.get(key);
-    if (existing !== undefined) return existing;
-    const p = vertices[vi - 1];
-    if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1]) || !Number.isFinite(p[2])) return null;
-    let stored = null;
-    if (ni > 0) {
-      const n = normals[ni - 1];
-      if (!n || !Number.isFinite(n[0]) || !Number.isFinite(n[1]) || !Number.isFinite(n[2])) return null;
-      stored = n;
-    }
-    const id = positions.length / 3;
-    positions.push(p[0], p[1], p[2]);
-    if (stored) outNormals.push(stored[0], stored[1], stored[2]);
-    else {
-      outNormals.push(0, 0, 0);
-      needsNormal.add(id);
-    }
-    welded.set(key, id);
-    return id;
-  }
-  const lines = text.split(/\r?\n/);
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    const line = lines[lineIndex].trim();
-    if (!line || line.charCodeAt(0) === 35) continue;
-    const parts = line.split(/\s+/);
-    const tag = parts[0];
-    if (tag === "v" && parts.length >= 4) vertices.push([+parts[1], +parts[2], +parts[3]]);
-    else if (tag === "vn" && parts.length >= 4) normals.push([+parts[1], +parts[2], +parts[3]]);
-    else if (tag === "f" && parts.length >= 4) {
-      const refs = [];
-      let bad = null;
-      for (let i = 1; i < parts.length; i++) {
-        const bits = parts[i].split("/");
-        const vi = +bits[0];
-        const ni = bits.length > 2 && bits[2] !== "" ? +bits[2] : 0;
-        let resolved = vi;
-        if (vi < 0) resolved = vertices.length + vi + 1;
-        let resolvedN = ni;
-        if (ni < 0) resolvedN = normals.length + ni + 1;
-        const vertexOk = Number.isFinite(vi) && vi !== 0 && resolved >= 1 && resolved <= vertices.length;
-        const normalOk = ni === 0 || (resolvedN >= 1 && resolvedN <= normals.length);
-        if (!vertexOk || !normalOk) {
-          bad = parts[i];
-          break;
-        }
-        refs.push([vi, ni]);
-      }
-      if (bad != null || refs.length < 3) {
-        console.warn(`OBJ 第 ${lineIndex + 1} 行索引无效（${bad || line}），已跳过`);
-        continue;
-      }
-      const ids = [];
-      for (const [vi, ni] of refs) {
-        const id = take(vi, ni);
-        if (id == null) {
-          bad = `${vi}/${ni}`;
-          break;
-        }
-        ids.push(id);
-      }
-      if (bad != null || ids.length < 3) {
-        console.warn(`OBJ 第 ${lineIndex + 1} 行索引无效（${bad || line}），已跳过`);
-        continue;
-      }
-      for (let i = 1; i + 1 < ids.length; i++) {
-        const a = ids[0];
-        const b = ids[i];
-        const c = ids[i + 1];
-        indices.push(a, b, c);
-        const ax = positions[a * 3];
-        const ay = positions[a * 3 + 1];
-        const az = positions[a * 3 + 2];
-        const bx = positions[b * 3] - ax;
-        const by = positions[b * 3 + 1] - ay;
-        const bz = positions[b * 3 + 2] - az;
-        const cx = positions[c * 3] - ax;
-        const cy = positions[c * 3 + 1] - ay;
-        const cz = positions[c * 3 + 2] - az;
-        const nx = by * cz - bz * cy;
-        const ny = bz * cx - bx * cz;
-        const nz = bx * cy - by * cx;
-        if (nx * nx + ny * ny + nz * nz < 1e-20) continue;
-        for (const id of [a, b, c]) {
-          if (!needsNormal.has(id)) continue;
-          outNormals[id * 3] += nx;
-          outNormals[id * 3 + 1] += ny;
-          outNormals[id * 3 + 2] += nz;
-        }
-      }
-    }
-  }
-  for (const id of needsNormal) {
-    const o = id * 3;
-    const len = Math.hypot(outNormals[o], outNormals[o + 1], outNormals[o + 2]);
-    if (len < 1e-12) {
-      outNormals[o] = 0;
-      outNormals[o + 1] = 1;
-      outNormals[o + 2] = 0;
-    } else {
-      outNormals[o] /= len;
-      outNormals[o + 1] /= len;
-      outNormals[o + 2] /= len;
-    }
-  }
-  return {
-    positions: Float32Array.from(positions),
-    normals: Float32Array.from(outNormals),
-    indices: Uint32Array.from(indices),
-    count: indices.length / 3,
-    knobLocal: [0, 1.34, 0],
-  };
-}
-
-export function teapotToOBJ() {
-  const mesh = buildTeapot();
-  const lines = [
-    "# teapot.obj",
-    "# Tessellated teapot for the CPU ray tracer.",
-    "# Body and lid are surfaces of revolution; spout and handle are tubes swept along cubic Bezier curves.",
-  ];
-  const pos = mesh.positions;
-  const nrm = mesh.normals;
-  for (let i = 0; i < pos.length; i += 3) {
-    lines.push(`v ${pos[i].toFixed(5)} ${pos[i + 1].toFixed(5)} ${pos[i + 2].toFixed(5)}`);
-  }
-  for (let i = 0; i < nrm.length; i += 3) {
-    lines.push(`vn ${nrm[i].toFixed(5)} ${nrm[i + 1].toFixed(5)} ${nrm[i + 2].toFixed(5)}`);
-  }
-  const idx = mesh.indices;
-  for (let i = 0; i < idx.length; i += 3) {
-    const a = idx[i] + 1;
-    const b = idx[i + 1] + 1;
-    const c = idx[i + 2] + 1;
-    lines.push(`f ${a}//${a} ${b}//${b} ${c}//${c}`);
-  }
-  return lines.join("\n") + "\n";
-}
-
-function buildTeapot() {
-  const positions = [];
-  const normals = [];
-  const indices = [];
-  const body = [
-    [0.0, 0.4],
-    [0.02, 0.48],
-    [0.08, 0.62],
-    [0.18, 0.78],
-    [0.34, 0.9],
-    [0.5, 0.92],
-    [0.64, 0.78],
-    [0.76, 0.58],
-    [0.88, 0.44],
-    [1.0, 0.38],
-    [1.08, 0.42],
-    [1.14, 0.52],
-  ];
-  addRevolution(positions, normals, indices, (t) => catmull(body, t), 36, 48, true);
-  const lid = [
-    [0.98, 0.36],
-    [1.02, 0.4],
-    [1.08, 0.34],
-    [1.16, 0.22],
-    [1.24, 0.1],
-    [1.3, 0.0],
-  ];
-  addRevolution(positions, normals, indices, (t) => catmull(lid, t), 16, 32, true);
-  addTube(
-    positions,
-    normals,
-    indices,
-    [
-      [0.55, 0.55, 0],
-      [1.05, 0.5, 0],
-      [1.45, 0.95, 0],
-      [1.18, 1.2, 0],
-    ],
-    0.09,
-    0.035,
-    18,
-    14,
-    true
-  );
-  addTube(
-    positions,
-    normals,
-    indices,
-    [
-      [-0.5, 0.38, 0],
-      [-1.25, 0.32, 0],
-      [-1.32, 0.98, 0],
-      [-0.42, 0.98, 0],
-    ],
-    0.055,
-    0.05,
-    16,
-    12,
-    true
-  );
-  const knobLocal = [0, 1.34, 0];
-  return {
-    positions: Float32Array.from(positions),
-    normals: Float32Array.from(normals),
-    indices: Uint32Array.from(indices),
-    count: indices.length / 3,
-    knobLocal,
-    mat: null,
-  };
-}
-
-function addRevolution(positions, normals, indices, profile, stacks, slices, capBottom) {
-  const base = positions.length / 3;
-  for (let i = 0; i <= stacks; i++) {
-    const p = profile(i / stacks);
-    let nr = p.dy;
-    let ny = -p.dr;
-    const nl = Math.hypot(nr, ny) || 1;
-    nr /= nl;
-    ny /= nl;
-    for (let j = 0; j <= slices; j++) {
-      const th = (j / slices) * Math.PI * 2;
-      const c = Math.cos(th);
-      const s = Math.sin(th);
-      positions.push(p.r * c, p.y, p.r * s);
-      normals.push(nr * c, ny, nr * s);
-    }
-  }
-  const row = slices + 1;
-  for (let i = 0; i < stacks; i++) {
-    for (let j = 0; j < slices; j++) {
-      const a = base + i * row + j;
-      const b = a + 1;
-      const c = a + row;
-      const d = c + 1;
-      pushTri(indices, a, c, b);
-      pushTri(indices, b, c, d);
-    }
-  }
-  if (capBottom) {
-    const p0 = profile(0);
-    const center = positions.length / 3;
-    positions.push(0, p0.y, 0);
-    normals.push(0, p0.dy >= 0 ? -1 : 1, 0);
-    const ySign = p0.dy >= 0 ? -1 : 1;
-    normals[normals.length - 2] = ySign;
-    for (let j = 0; j < slices; j++) {
-      const a = base + j;
-      const b = base + j + 1;
-      if (ySign < 0) pushTri(indices, center, b, a);
-      else pushTri(indices, center, a, b);
-    }
-  }
-}
-
-function addTube(positions, normals, indices, bez, r0, r1, steps, slices, cap) {
-  const base = positions.length / 3;
-  const frames = [];
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-    const p = cubic(bez, t);
-    const tang = cubicTan(bez, t);
-    const tl = Math.hypot(tang[0], tang[1], tang[2]) || 1;
-    const tx = tang[0] / tl;
-    const ty = tang[1] / tl;
-    const tz = tang[2] / tl;
-    let hx = 0;
-    let hy = 0;
-    let hz = 1;
-    const dot = hx * tx + hy * ty + hz * tz;
-    hx -= tx * dot;
-    hy -= ty * dot;
-    hz -= tz * dot;
-    let hl = Math.hypot(hx, hy, hz);
-    if (hl < 1e-4) {
-      hx = 0;
-      hy = 1;
-      hz = 0;
-      const d2 = hx * tx + hy * ty + hz * tz;
-      hx -= tx * d2;
-      hy -= ty * d2;
-      hz -= tz * d2;
-      hl = Math.hypot(hx, hy, hz) || 1;
-    }
-    hx /= hl;
-    hy /= hl;
-    hz /= hl;
-    const bx = ty * hz - tz * hy;
-    const by = tz * hx - tx * hz;
-    const bz = tx * hy - ty * hx;
-    frames.push({ p, hx, hy, hz, bx, by, bz, r: r0 + (r1 - r0) * t, tx, ty, tz });
-  }
-  for (let i = 0; i <= steps; i++) {
-    const f = frames[i];
-    for (let j = 0; j <= slices; j++) {
-      const th = (j / slices) * Math.PI * 2;
-      const c = Math.cos(th);
-      const s = Math.sin(th);
-      const nx = f.hx * c + f.bx * s;
-      const ny = f.hy * c + f.by * s;
-      const nz = f.hz * c + f.bz * s;
-      positions.push(f.p[0] + nx * f.r, f.p[1] + ny * f.r, f.p[2] + nz * f.r);
-      normals.push(nx, ny, nz);
-    }
-  }
-  const row = slices + 1;
-  for (let i = 0; i < steps; i++) {
-    for (let j = 0; j < slices; j++) {
-      const a = base + i * row + j;
-      const b = a + 1;
-      const c = a + row;
-      const d = c + 1;
-      pushTri(indices, a, c, b);
-      pushTri(indices, b, c, d);
-    }
-  }
-  if (cap) {
-    capRing(positions, normals, indices, frames[0], base, slices, true);
-    capRing(positions, normals, indices, frames[steps], base + steps * row, slices, false);
-  }
-}
-
-function capRing(positions, normals, indices, frame, ringStart, slices, startCap) {
-  const center = positions.length / 3;
-  const s = startCap ? -1 : 1;
-  positions.push(frame.p[0], frame.p[1], frame.p[2]);
-  normals.push(frame.tx * s, frame.ty * s, frame.tz * s);
-  for (let j = 0; j < slices; j++) {
-    const a = ringStart + j;
-    const b = ringStart + j + 1;
-    if (startCap) pushTri(indices, center, a, b);
-    else pushTri(indices, center, b, a);
-  }
-}
-
-function pushTri(indices, a, b, c) {
-  indices.push(a, b, c);
-}
-
-function catmull(points, t) {
-  const n = points.length - 1;
-  const x = Math.min(n - 0.0001, Math.max(0, t * n));
-  const i = Math.floor(x);
-  const u = x - i;
-  const p0 = points[Math.max(0, i - 1)];
-  const p1 = points[i];
-  const p2 = points[Math.min(n, i + 1)];
-  const p3 = points[Math.min(n, i + 2)];
-  const y = cr(p0[0], p1[0], p2[0], p3[0], u);
-  const r = cr(p0[1], p1[1], p2[1], p3[1], u);
-  const dy = crd(p0[0], p1[0], p2[0], p3[0], u);
-  const dr = crd(p0[1], p1[1], p2[1], p3[1], u);
-  return { y, r: Math.max(0, r), dy, dr };
-}
-
-function cr(p0, p1, p2, p3, u) {
-  return 0.5 * (
-    2 * p1 +
-    (-p0 + p2) * u +
-    (2 * p0 - 5 * p1 + 4 * p2 - p3) * u * u +
-    (-p0 + 3 * p1 - 3 * p2 + p3) * u * u * u
-  );
-}
-
-function crd(p0, p1, p2, p3, u) {
-  return 0.5 * (
-    (-p0 + p2) +
-    2 * (2 * p0 - 5 * p1 + 4 * p2 - p3) * u +
-    3 * (-p0 + 3 * p1 - 3 * p2 + p3) * u * u
-  );
-}
-
-function cubic(p, t) {
-  const u = 1 - t;
-  const uu = u * u;
-  const tt = t * t;
-  const c0 = uu * u;
-  const c1 = 3 * uu * t;
-  const c2 = 3 * u * tt;
-  const c3 = tt * t;
-  return [
-    c0 * p[0][0] + c1 * p[1][0] + c2 * p[2][0] + c3 * p[3][0],
-    c0 * p[0][1] + c1 * p[1][1] + c2 * p[2][1] + c3 * p[3][1],
-    c0 * p[0][2] + c1 * p[1][2] + c2 * p[2][2] + c3 * p[3][2],
-  ];
-}
-
-function cubicTan(p, t) {
-  const u = 1 - t;
-  return [
-    3 * u * u * (p[1][0] - p[0][0]) + 6 * u * t * (p[2][0] - p[1][0]) + 3 * t * t * (p[3][0] - p[2][0]),
-    3 * u * u * (p[1][1] - p[0][1]) + 6 * u * t * (p[2][1] - p[1][1]) + 3 * t * t * (p[3][1] - p[2][1]),
-    3 * u * u * (p[1][2] - p[0][2]) + 6 * u * t * (p[2][2] - p[1][2]) + 3 * t * t * (p[3][2] - p[2][2]),
-  ];
 }

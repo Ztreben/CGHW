@@ -1,8 +1,19 @@
+/**
+ * 一块画面的工作线程。先装上 onmessage，再去读 teapot.obj。
+ * 主线程在 boot 里会立刻发任务。若等模型读完才开始听，那些消息会丢，画面停在底色。
+ */
+
 import { createTracer, denoise } from "./render.js";
 
 const pending = [];
 let tracer = null;
 
+/**
+ * 处理一条主线程消息。ping 只回报三角形数和模型来源。
+ * denoise 使用对方转交过来的缓冲，返回的新缓冲再转回主线程。
+ * 其余消息是一块画面：guide 写引导，preview 和 sample 写颜色。
+ * @param {object} job
+ */
 function handle(job) {
   if (job.kind === "ping") {
     self.postMessage({
@@ -15,7 +26,7 @@ function handle(job) {
   if (job.kind === "denoise") {
     // color 和 guide 的 ArrayBuffer 已从主线程转来，这里独占。
     // denoise 不改它们，返回的新缓冲转回主线程后归主线程所有。
-    const result = denoise(job.color, job.guide, job.w, job.h);
+    const result = denoise(job.color, job.guide, job.w, job.h, job.aperture || 0);
     self.postMessage({ kind: "denoise", jobId: job.jobId, buffer: result }, [result.buffer]);
     return;
   }

@@ -15,6 +15,7 @@ html, body {
   overflow: hidden;
 }
 
+/* 追踪结果铺满窗口。实际像素由 main.js 按长边大约 768 写进 canvas，CSS 只负责铺开。 */
 #view {
   position: fixed;
   inset: 0;
@@ -23,6 +24,7 @@ html, body {
   background: var(--room);
 }
 
+/* 标题压在画面上，不接指针，拖动仍然作用在 canvas。 */
 header {
   position: absolute;
   z-index: 2;
@@ -68,6 +70,7 @@ h1 {
   color: var(--paper-dim);
 }
 
+/* 底部参数条。滑条改变追踪，曝光滑条只重做色调映射。 */
 .dock {
   position: absolute;
   z-index: 2;
@@ -177,6 +180,7 @@ input[type="checkbox"]:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+/* 采样进度。scaleX 由 main.js 按已完成的样本数设置。 */
 .progress {
   position: absolute;
   z-index: 3;
