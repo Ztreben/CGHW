@@ -113,7 +113,8 @@ function boot() {
  * 绑定滑条、复选框、暂停、复位、键盘和指针。
  * 改变追踪参数会重新出图。曝光滑条只重做色调映射。降噪开关立刻重画当前累积。
  * 左键环视，滚轮推拉，右键或 Shift 平移。拖动和滚轮期间走快预览，松手后再精修。
- * R 回到取景，空格暂停。phi 限制在 0.55 到 1.52，避免相机翻过天顶。
+ * R 和「回到取景」恢复开场：机位、光圈、曝光、反射率、递归、采样、间接光、色散、硬阴影、降噪和成图视图。
+ * 暂停也会被清掉。phi 限制在 0.55 到 1.52，避免相机翻过天顶。
  */
 function bindControls() {
   const retrace = [fields.reflectivity, fields.depth, fields.samples, fields.aperture, fields.indirect, fields.dispersion, fields.hard, fields.mode];
@@ -135,6 +136,14 @@ function bindControls() {
     fields.ev.value = "0";
     fields.reflectivity.value = "1";
     fields.depth.value = "5";
+    fields.samples.value = "12";
+    fields.indirect.checked = true;
+    fields.dispersion.checked = true;
+    fields.hard.checked = false;
+    fields.denoise.checked = true;
+    fields.mode.value = "color";
+    running = true;
+    pauseBtn.textContent = "暂停";
     syncLabels();
     requestRender();
   });

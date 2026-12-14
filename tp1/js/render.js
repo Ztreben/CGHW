@@ -812,6 +812,20 @@ export function selfTest() {
   if (Math.abs(DISPERSION_SHIFTS[2] - DISPERSION_SHIFTS[0]) < 0.08) {
     errors.push("色散折射率差太小，轮廓上分不开");
   }
+  const sheet = parseOBJ("v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1\nf 1//1 3//1 2//1\n");
+  if (sheet.count !== 2) errors.push("薄壁两面都应保留");
+  if (sheet.positions.length < 18) errors.push("薄壁两侧的顶点应拆开，避免法线被平均");
+  let front = 0;
+  let back = 0;
+  for (let t = 0; t < 2; t++) {
+    const a = sheet.indices[t * 3];
+    const nz = sheet.normals[a * 3 + 2];
+    if (t === 0) front = nz;
+    else back = nz;
+  }
+  if (!(front > 0.9 && back < -0.9)) {
+    errors.push("薄壁两侧法线应分别朝外，得到 " + front.toFixed(2) + " / " + back.toFixed(2));
+  }
   const subject = new Float32Array(120 * 3);
   for (let i = 0; i < 100; i++) subject[i * 3] = subject[i * 3 + 1] = subject[i * 3 + 2] = 0.08;
   for (let i = 100; i < 120; i++) subject[i * 3] = subject[i * 3 + 1] = subject[i * 3 + 2] = 1.8;
@@ -1515,9 +1529,10 @@ const WIN = { x0: -0.82, x1: 0.98, y0: 0.36, y1: 1.92, z: -1.62 };
  * @returns {object} 图元数组、灯、网格、镜子材质和统计
  */
 function buildScene(objText) {
+  // 指数 100 让肩上的 Blinn 高光比漫反射窄一圈，投影上指得出来。ks 仍是 0.42，不再加成旧壶那一套 0.9。
   const ceramic = matOpaque({
     ar: 0.36, ag: 0.16, ab: 0.11,
-    kd: 0.82, ks: 0.42, ka: 0.06, shininess: 56, roughness: 0.38, reflect: 0.1,
+    kd: 0.82, ks: 0.42, ka: 0.06, shininess: 100, roughness: 0.38, reflect: 0.1,
   });
   const stone = matOpaque({
     ar: 0.45, ag: 0.42, ab: 0.37,

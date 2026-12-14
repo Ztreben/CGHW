@@ -251,6 +251,8 @@ export function buildBVH(positions, normals, indices, mat) {
  * 读取 OBJ 文本。支持 v、vn、f。f 可以是 v、v//vn 或 v/vt/vn，负索引按文件尾部回绕。
  * 四边及更多边的面扇形拆成三角形。越界或非数字索引跳过这一行并 console.warn，不抛异常。
  * 没有 vn 的顶点先把叉乘按面积累加，最后归一化。叉乘接近 0 时退回 (0, 1, 0)。
+ * 顶点聚类会把薄壁两侧焊到同一个顶点上，文件里的 vn 是两侧的平均，壶嘴上就是一块斜掉的法线。
+ * 读完后按面法线把这种顶点拆开：夹角大约 60° 以内仍共用光滑法线，对得上的顶点保持原法线。三角形数不变。
  * 第一行形如 `# knob x y z` 时记下壶钮的局部坐标。没有这行的模型，包括 Stanford Bunny，不会长出球。
  * @param {string} text
  * @returns {{positions:Float32Array,normals:Float32Array,indices:Uint32Array,count:number,knobLocal:number[]|null}}
@@ -391,13 +393,127 @@ export function parseOBJ(text) {
       outNormals[o + 2] /= len;
     }
   }
+  const repaired = splitCreases(positions, outNormals, indices);
   return {
-    positions: Float32Array.from(positions),
-    normals: Float32Array.from(outNormals),
-    indices: Uint32Array.from(indices),
-    count: indices.length / 3,
+    positions: Float32Array.from(repaired.positions),
+    normals: Float32Array.from(repaired.normals),
+    indices: Uint32Array.from(repaired.indices),
+    count: repaired.indices.length / 3,
     knobLocal,
   };
+}
+
+/**
+ * 把薄壁两侧焊在一起的顶点拆开，并给每一侧重算面积加权法线。
+ * 一个顶点周围的面，只要和某一组的平均法线夹角余弦大于 0.5（大约 60°），就留在那一组。
+ * 只有一组时不动索引、也不改文件里原来的 vn，壶身已经光滑的地方保持原样。
+ * 两组以上说明这个顶点同时挨着朝外和朝里的面，第一组占用原顶点，其余各组复制一份位置。
+ * @param {number[]} positions
+ * @param {number[]} normals 与 positions 等长
+ * @param {number[]} indices
+ * @returns {{positions:number[],normals:number[],indices:number[]}}
+ */
+function splitCreases(positions, normals, indices) {
+  const cosLimit = 0.5;
+  const triCount = indices.length / 3;
+  const vertCount = positions.length / 3;
+  const faceN = new Float32Array(triCount * 3);
+  const faceA = new Float32Array(triCount);
+  const corners = Array.from({ length: vertCount }, () => []);
+  for (let t = 0; t < triCount; t++) {
+    const a = indices[t * 3];
+    const b = indices[t * 3 + 1];
+    const c = indices[t * 3 + 2];
+    const ax = positions[a * 3];
+    const ay = positions[a * 3 + 1];
+    const az = positions[a * 3 + 2];
+    const e1x = positions[b * 3] - ax;
+    const e1y = positions[b * 3 + 1] - ay;
+    const e1z = positions[b * 3 + 2] - az;
+    const e2x = positions[c * 3] - ax;
+    const e2y = positions[c * 3 + 1] - ay;
+    const e2z = positions[c * 3 + 2] - az;
+    let nx = e1y * e2z - e1z * e2y;
+    let ny = e1z * e2x - e1x * e2z;
+    let nz = e1x * e2y - e1y * e2x;
+    const len = Math.hypot(nx, ny, nz);
+    faceA[t] = len * 0.5;
+    if (len < 1e-20) {
+      nx = 0;
+      ny = 1;
+      nz = 0;
+    } else {
+      nx /= len;
+      ny /= len;
+      nz /= len;
+    }
+    faceN[t * 3] = nx;
+    faceN[t * 3 + 1] = ny;
+    faceN[t * 3 + 2] = nz;
+    corners[a].push(t, 0);
+    corners[b].push(t, 1);
+    corners[c].push(t, 2);
+  }
+  const outPos = positions.slice();
+  const outNrm = normals.slice();
+  const outIdx = indices.slice();
+  for (let v = 0; v < vertCount; v++) {
+    const incident = corners[v];
+    if (incident.length < 4) continue;
+    const clusters = [];
+    for (let i = 0; i < incident.length; i += 2) {
+      const t = incident[i];
+      const corner = incident[i + 1];
+      const nx = faceN[t * 3];
+      const ny = faceN[t * 3 + 1];
+      const nz = faceN[t * 3 + 2];
+      const area = faceA[t] > 1e-12 ? faceA[t] : 1e-12;
+      let placed = -1;
+      for (let c = 0; c < clusters.length; c++) {
+        const cluster = clusters[c];
+        const cl = Math.hypot(cluster.nx, cluster.ny, cluster.nz) || 1;
+        const dot = (cluster.nx * nx + cluster.ny * ny + cluster.nz * nz) / cl;
+        if (dot > cosLimit) {
+          placed = c;
+          break;
+        }
+      }
+      if (placed < 0) {
+        clusters.push({ nx: nx * area, ny: ny * area, nz: nz * area, members: [t, corner] });
+      } else {
+        const cluster = clusters[placed];
+        cluster.nx += nx * area;
+        cluster.ny += ny * area;
+        cluster.nz += nz * area;
+        cluster.members.push(t, corner);
+      }
+    }
+    if (clusters.length < 2) continue;
+    for (let c = 0; c < clusters.length; c++) {
+      const cluster = clusters[c];
+      let id = v;
+      if (c > 0) {
+        id = outPos.length / 3;
+        outPos.push(positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]);
+        outNrm.push(0, 0, 0);
+      }
+      const cl = Math.hypot(cluster.nx, cluster.ny, cluster.nz);
+      const o = id * 3;
+      if (cl < 1e-12) {
+        outNrm[o] = 0;
+        outNrm[o + 1] = 1;
+        outNrm[o + 2] = 0;
+      } else {
+        outNrm[o] = cluster.nx / cl;
+        outNrm[o + 1] = cluster.ny / cl;
+        outNrm[o + 2] = cluster.nz / cl;
+      }
+      for (let i = 0; i < cluster.members.length; i += 2) {
+        outIdx[cluster.members[i] * 3 + cluster.members[i + 1]] = id;
+      }
+    }
+  }
+  return { positions: outPos, normals: outNrm, indices: outIdx };
 }
 
 /**
