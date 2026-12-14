@@ -13,9 +13,9 @@
 
 ## 场景
 
-入夜的一间屋子，后墙开着一扇窗。窗里是暖的地平线和一轮月亮，月亮是看得见边缘的圆盘，不是一块白斑。屋子中间是一只瓷茶壶，旁边有水晶球、红宝石球和金球。右边立着一面镜子，朝向窗户，里面能看见天。地砖会倒映这些东西。
+入夜的一间屋子，后墙开着一扇窗。窗里是暖的地平线和一轮月亮，月亮是看得见边缘的圆盘，不是一块白斑。屋子中间是一把紫砂圆壶，旁边有水晶球、红宝石球和金球。右边立着一面镜子，朝向窗户，里面能看见天。地砖会倒映这些东西。
 
-茶壶从 `models/teapot.obj` 读入。文件里是三角网格：壶身和壶盖是旋转曲面，壶嘴和把手是沿三次 Bézier 扫出来的圆管。加载器接受 `v`、`vn` 和 `f`，四边面会拆成两个三角形。读进来之后再做缩放、旋转，放到石座上，并用 BVH 求交。壶钮仍是一颗解析球。
+茶壶从 `models/teapot.obj` 读入。这是 Merlin Cheng 扫描的一把 1990 年代中国圆壶，短流、侧把、盖钮都在网格里，没有再另放一颗解析球。原网格约 7 万个三角形，放进光线追踪前按顶点聚类收到 21266 个。加载器接受 `v`、`vn` 和 `f`，四边面会拆成两个三角形。读进来之后缩放到和原来的取景相近的高度，旋转后放到石座上，并用 BVH 求交。材质是赭红色的陶，仍走 Blinn–Phong。
 
 ## 必做
 
@@ -25,12 +25,12 @@
 4. **递归反射**。默认 5 层，滑条可以从 1 调到 8。反射率滑条同时缩放菲涅尔反射。金属用 Schlick，随角度从本身的颜色变到白。
 5. **抗锯齿**。精修阶段做抖动分层超采样，默认目标 12，最少 4，也就是 2×2 以上。拖动和滚轮时先用低分辨率、两层反射的快预览，松手后再出完整的图。
 
-金属不再加一份 Blinn 高光。灯在镜子里的倒影就是高光，再加一次会把能量算两遍。暗部留了大约 6% 反照率的环境，避免反射到暗墙时变成纯黑。陶瓷和地面仍保留 Blinn–Phong，答辩时看壶肩上偏暖的那一块，和地砖上的高光。
+金属不再加一份 Blinn 高光。灯在镜子里的倒影就是高光，再加一次会把能量算两遍。暗部留了大约 6% 反照率的环境，避免反射到暗墙时变成纯黑。紫砂壶、石座、墙和地面仍保留 Blinn–Phong，答辩时看壶肩上偏暖的那一块，和地砖上的高光。
 
 ## 选做
 
 - **折射**。Snell 定律，全内反射，水晶球额外做色散：红、绿、蓝三条光线的折射率差是 -0.05、0、0.05，只在轮廓上分开。
-- **三角网格与 OBJ**。`parseOBJ` 读 `models/teapot.obj`，5500 个三角形，再交给 `buildBVH`。没有 `vn` 时按面积加权补顶点法线。壶身、壶盖、壶嘴、把手都在。
+- **三角网格与 OBJ**。`parseOBJ` 读 `models/teapot.obj`，21266 个三角形，再交给 `buildBVH`。没有 `vn` 时按面积加权补顶点法线。壶身、壶盖、壶嘴、把手都在。
 - **程序化天空盒和棋盘**。没命中的光线走 `skyColor`：地平线、天顶、月亮和星。地面 `floorAlbedo` 按格子交替两种石色，灰缝单独算。
 - **并行**。`worker.js` 负责一块画面，`main.js` 的 `boot` 按 `min(7, 核数 - 1)` 开线程，降噪也走这些线程。块从画面中心往外排。
 - **间接光**。漫反射的第一次击中再按余弦加权追一条光线，开关是页面上的「间接光」。这条线如果直接打到灯或窗户，不再加发光，直接光只由阴影射线负责。精修用 `armQmc` / `radicalInverse` 的 Halton 序列。
@@ -71,9 +71,9 @@
 | `js/mesh.js` | OBJ、BVH、旋转曲面和 Bézier 扫掠 |
 | `js/image.js` | 曝光、泛光、色调映射、降噪 |
 | `js/worker.js` | 追踪一块画面，或跑一次降噪 |
-| `models/teapot.obj` | 茶壶网格，5500 个三角形 |
+| `models/teapot.obj` | 紫砂圆壶网格，21266 个三角形 |
 | `models/external/stanford-bunny.obj` | Stanford Bunny，只用来验证加载，不进主场景。包围盒远小于茶壶时会缩放到相近高度，没有壶钮注释 |
-| `screenshots/night-color.png` | 16 次采样的成图 |
+| `screenshots/night-color.png` | 6 次采样的成图 |
 | `screenshots/night-normal.png` | 法线图，答辩时对照求交 |
 | `screenshots/external-color.png` | 兔子放进同一机位后的成图，只作加载验证 |
 | `screenshots/external-normal.png` | 同一机位的法线，用来看没有 vn 时补出来的法线 |
@@ -82,9 +82,9 @@
 
 ## 截图
 
-下面这张是 1200×750、16 次采样之后的成图。地砖灰缝、玻璃轮廓和壶把内圈都已经做过抖动超采样。页面上打开时会先看到一张预览，停几秒后影子变软，再收到这张的样子。
+下面这张是 1200×750、6 次采样之后的成图。地砖灰缝、玻璃轮廓和壶把都已经做过抖动超采样。页面上打开时会先看到一张预览，停几秒后影子变软，再收到这张的样子。
 
-![夜窗：瓷茶壶、水晶球、红宝石、金球，窗外是黄昏的地平线和一轮月亮](screenshots/night-color.png)
+![夜窗：紫砂圆壶、水晶球、红宝石、金球，窗外是黄昏的地平线和一轮月亮](screenshots/night-color.png)
 
 ## 做过的坑
 
@@ -107,5 +107,6 @@
 
 - Edward Angel, Dave Shreiner, *Interactive Computer Graphics*, 8th ed. 第 13 章光线追踪，第 6 章 Blinn–Phong，第 11 章曲线曲面。
 - Peter Shirley, *Ray Tracing in One Weekend*。递归结构、电介质和金属的分法参考了这本小册子，代码是自己写的。
-- 茶壶的生成方式是旋转曲面加 Bézier 扫掠，写成 `models/teapot.obj` 再由加载器读回。不是外部下载的扫描模型。
+- 画面上的壶是 Merlin Cheng 的 “Chinese Tea Pot”，1990 年代中国茶壶扫描。页面：https://poly.pizza/m/8CehjFekLaY 。许可是 Creative Commons Attribution，使用时需要署名。下载的是 GLB，去掉脚下一片薄底，按顶点聚类收到 21266 个三角形，壶嘴转到 +X，写成 `models/teapot.obj`。
+- `mesh.js:buildTeapot` 里仍留着旋转曲面和三次 Bézier 扫掠，可以导出另一只壶。夜窗现在不读那只。
 - Stanford Bunny，`models/external/stanford-bunny.obj`。没有放进夜窗，只用来确认加载器能读外部网格。文件：https://github.com/alecjacobson/common-3d-test-models/blob/master/data/stanford-bunny.obj 。该仓库注明扫描来自 Stanford 3D Scanning Repository：http://graphics.stanford.edu/data/3Dscanrep/ 。重建论文是 Greg Turk, Marc Levoy, *Zippered Polygon Meshes from Range Images*, SIGGRAPH 1994。Stanford 的使用条件：可以用于研究，也可以免费再分发；不要用于商业，也不要放进售卖的产品，除非得到 Stanford Computer Graphics Laboratory 许可。

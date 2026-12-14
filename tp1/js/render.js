@@ -1516,8 +1516,8 @@ const WIN = { x0: -0.82, x1: 0.98, y0: 0.36, y1: 1.92, z: -1.62 };
  */
 function buildScene(objText) {
   const ceramic = matOpaque({
-    ar: 0.56, ag: 0.54, ab: 0.50,
-    kd: 0.7, ks: 0.9, ka: 0.05, shininess: 160, roughness: 0.08, reflect: 0.12,
+    ar: 0.36, ag: 0.16, ab: 0.11,
+    kd: 0.82, ks: 0.42, ka: 0.06, shininess: 56, roughness: 0.38, reflect: 0.1,
   });
   const stone = matOpaque({
     ar: 0.45, ag: 0.42, ab: 0.37,
@@ -1935,7 +1935,7 @@ function box(x0, x1, y0, y1, z0, z1, mat, role) {
 
 /**
  * 不透明绝缘体。保留 kd、ks、ka、shininess，供 Blinn–Phong 使用。
- * reflect 再乘到菲涅尔上，陶瓷是 0.12，所以掠射也不会变成镜子。
+ * reflect 再乘到菲涅尔上，紫砂壶是 0.1，所以掠射也不会变成镜子。
  * @param {object} o 反照率、光照系数、粗糙度、reflect
  * @returns {object}
  */

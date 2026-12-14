@@ -78,9 +78,7 @@ function boot() {
       if (event.data && event.data.kind === "ready") {
         if (!boot.reported) {
           boot.reported = true;
-          meshNote = event.data.source === "teapot.obj"
-            ? `OBJ ${event.data.triangles}`
-            : "";
+          meshNote = event.data.triangles ? `OBJ ${event.data.triangles}` : "";
           setStatus();
         }
         return;
@@ -505,7 +503,7 @@ async function paint(hdr, mode, bloom, guideSnap = null, token = generation, den
 }
 
 /**
- * 更新状态文字和进度条。网格读完后会带上 `OBJ 5500` 这样的三角形数。
+ * 更新状态文字和进度条。网格读完后会带上 `OBJ` 和三角形数。
  * 拖动时显示「取景」，检查图显示「检查图」，精修显示「已采样 / 目标」。
  */
 function setStatus() {

@@ -1,6 +1,6 @@
 /**
  * 三角网格：OBJ、BVH、茶壶。
- * 壶身和壶盖是旋转曲面，壶嘴和壶把是沿三次 Bézier 扫出的圆管。
+ * 夜窗读入的 `teapot.obj` 是扫描的中国圆壶。`buildTeapot` 仍能用旋转曲面和三次 Bézier 圆管另做一只。
  */
 
 /**
@@ -124,7 +124,7 @@ function aabbHit(node, ox, oy, oz, dx, dy, dz, tMin, tMax) {
 /**
  * 为三角网格建一棵二叉树。每个三角形预先展开成顶点、两条边、三个顶点法线，求交时不再回查索引。
  * 划分方式：取包围盒最长的轴，按三角形中心排序，从中间切开。叶子最多 4 个三角形。
- * 这是中点划分，不是表面积启发式。5500 个三角形足够把求交从「每条射线扫全部」变成「沿盒子往下走」。
+ * 这是中点划分，不是表面积启发式。夜窗的壶大约两万个三角形，沿盒子往下走，不必每条射线扫全部。
  * @param {Float32Array} positions xyz 紧密排列
  * @param {Float32Array} normals 与 positions 等长，单位向量
  * @param {Uint32Array} indices 每三个一组
