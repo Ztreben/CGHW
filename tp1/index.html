@@ -6,17 +6,90 @@
   <title>夜窗 · 光线追踪</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&family=Outfit:wght@380;500&display=swap" rel="stylesheet">
+  <!-- 字体不挡页面：先当成打印样式取回来，取到了再启用。取不到就用系统字体，追踪照常开始。 -->
+  <link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&family=Outfit:wght@380;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
   <!-- 画面画在这张 canvas 上，相当于教材里的 gl.drawPixels。控件是 HTML，不进追踪。 -->
   <canvas id="view" aria-label="夜窗，光线追踪画面"></canvas>
+  <!-- 选中物体的描边画在这一层，和画面同样大小，不接指针。 -->
+  <canvas id="overlay" aria-hidden="true"></canvas>
+  <!-- 曲线生成的壶的剖面、Bézier 曲线和控制点画在这一层。 -->
+  <canvas id="curves" aria-hidden="true"></canvas>
   <header>
     <h1>夜窗</h1>
     <p class="lead">从每个像素往回追光。玻璃会折出一圈色边，金属倒映这间屋子，影子落在地砖上。</p>
-    <p class="help">拖动环视，滚轮推进，右键平移。</p>
+    <p class="help">拖动环视，滚轮推进，右键平移。单击选中并对焦，双击转过去看。数字键 1 到 5 换机位，H 收起面板。主体换成曲线生成的壶以后，金色的控制点可以拖。</p>
   </header>
+  <aside class="stage" id="stage" aria-label="机位、场景和材质">
+    <section>
+      <h2>机位</h2>
+      <div class="shots" id="shots">
+        <button type="button" data-shot="0" title="按 1">全景</button>
+        <button type="button" data-shot="1" title="按 2">壶嘴</button>
+        <button type="button" data-shot="2" title="按 3">水晶球</button>
+        <button type="button" data-shot="3" title="按 4">立镜</button>
+        <button type="button" data-shot="4" title="按 5">俯视</button>
+      </div>
+      <div class="toggles">
+        <button type="button" id="tour" aria-pressed="false">导览</button>
+        <button type="button" id="orbit" aria-pressed="false">环绕</button>
+      </div>
+    </section>
+    <section>
+      <h2>场景</h2>
+      <label class="line">
+        <span>主体</span>
+        <select id="model">
+          <option value="scan">扫描的圆壶</option>
+          <option value="procedural">曲线生成的壶</option>
+          <option value="bunny">兔子</option>
+        </select>
+      </label>
+      <div id="curve-box" hidden>
+        <label class="check">
+          <input id="curves-on" type="checkbox" checked>
+          显示曲线和控制点
+        </label>
+        <label>
+          <span>细分 <output id="detail-out"></output></span>
+          <input id="detail" type="range" min="0.15" max="1.5" step="0.05" value="1">
+        </label>
+        <button type="button" id="shape-reset">恢复曲线</button>
+      </div>
+      <label>
+        <span>天色 <output id="time-out"></output></span>
+        <input id="time" type="range" min="0" max="1" step="0.01" value="0">
+      </label>
+      <div class="toggles">
+        <button type="button" id="spin" aria-pressed="false">转盘</button>
+        <button type="button" id="dusk" aria-pressed="false">入夜</button>
+      </div>
+    </section>
+    <section>
+      <h2 id="picked">点一下画面里的物体，可以换它的材质</h2>
+      <div id="material-box" hidden>
+        <label class="line">
+          <span>材质</span>
+          <select id="material"></select>
+        </label>
+        <label>
+          <span>粗糙度 <output id="rough-out"></output></span>
+          <input id="rough" type="range" min="0.01" max="0.9" step="0.01" value="0.38">
+        </label>
+        <label>
+          <span>折射率 <output id="ior-out"></output></span>
+          <input id="ior" type="range" min="1.05" max="2.4" step="0.01" value="1.52">
+        </label>
+        <label class="line">
+          <span>颜色</span>
+          <input id="tint" type="color" value="#a36a55">
+        </label>
+        <button type="button" id="mat-reset">恢复这个物体</button>
+      </div>
+    </section>
+  </aside>
   <form class="dock" id="dock">
     <label>
       <span>反射率 <output id="reflectivity-out"></output></span>

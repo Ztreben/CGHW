@@ -20,7 +20,7 @@ import {
   logAverage,
   tonemap,
 } from "./image.js";
-import { buildBVH, buildTeapot, hitMesh, parseOBJ, teapotToOBJ } from "./mesh.js";
+import { buildBVH, buildTeapot, hitMesh, parseOBJ, TEAPOT_SHAPE, teapotCurves, teapotToOBJ } from "./mesh.js";
 
 export {
   applyBloom,
@@ -32,12 +32,93 @@ export {
   hitMesh,
   logAverage,
   parseOBJ,
+  TEAPOT_SHAPE,
+  teapotCurves,
   teapotToOBJ,
   tonemap,
 };
 
 // 水晶进入空气时的折射率差。±0.05 在轮廓上分得开，球心仍是同一条光路。
 const DISPERSION_SHIFTS = [-0.05, 0, 0.05];
+
+// 一条光线对像素最多还能贡献多少，低于这个比例就不再往下追。
+// 每反射或折射一次，后面的光都要先乘上这一次的系数。墙面的反射只有 1% 左右，
+// 反射里再看到的反射就只剩万分之一，追它要多打一条光线和三条阴影射线，画面上却看不出来。
+// 取千分之一：被丢掉的那一支就算正好看见灯（亮度 7.5），到像素上也不到 0.0075。
+// 和不截断相比，屏幕上最多差 4、5 级（满级 255），而且只有零星几个像素；每次采样快到原来的 2.5 倍。
+// 取到千分之四还能再快两成，但金球旁边会有一小片差到十几级，所以没有取那么大。
+const RAY_CUTOFF = 0.001;
+
+/**
+ * 画面里能被点中的东西。下标就是写进物体编号缓冲的数，0 留给没打中。
+ * editable 为真的可以在页面上换材质。球按位置起名，不按材质起名：金球换成玻璃以后还叫金球就不对了。
+ */
+export const OBJECTS = [
+  { key: "none", label: "", editable: false },
+  { key: "teapot", label: "主体", editable: true },
+  { key: "crystal", label: "左侧大球", editable: true },
+  { key: "ruby", label: "前方小球", editable: true },
+  { key: "gold", label: "右侧球", editable: true },
+  { key: "pedestal", label: "石座", editable: true },
+  { key: "floor", label: "地砖", editable: false },
+  { key: "wall", label: "墙", editable: false },
+  { key: "window", label: "窗", editable: false },
+  { key: "frame", label: "窗框", editable: false },
+  { key: "mirror", label: "立镜", editable: false },
+  { key: "wallmirror", label: "墙上的镜子", editable: false },
+  { key: "lamp", label: "灯", editable: false },
+];
+
+const OBJECT_INDEX = {};
+for (let i = 0; i < OBJECTS.length; i++) OBJECT_INDEX[OBJECTS[i].key] = i;
+
+/**
+ * 页面上可选的材质预设。kind 决定走哪条着色分支：opaque 是 Blinn–Phong，metal 是 Schlick 反射，glass 是折射。
+ * color 是线性 RGB，roughness 和 ior 是这个预设的粗糙度或折射率。这三项只给页面上的控件当初始值，着色用的数值在 presetMaterial 里。
+ */
+export const MATERIAL_PRESETS = [
+  { key: "clay", label: "紫砂陶", kind: "opaque", color: [0.36, 0.16, 0.11], roughness: 0.38 },
+  { key: "glaze", label: "釉面瓷", kind: "opaque", color: [0.78, 0.8, 0.78], roughness: 0.05 },
+  { key: "stone", label: "石材", kind: "opaque", color: [0.45, 0.42, 0.37], roughness: 0.55 },
+  { key: "gold", label: "黄金", kind: "metal", color: [1, 0.72, 0.28], roughness: 0.07 },
+  { key: "silver", label: "镜面银", kind: "metal", color: [0.97, 0.97, 0.96], roughness: 0.015 },
+  { key: "copper", label: "磨砂铜", kind: "metal", color: [0.95, 0.55, 0.38], roughness: 0.3 },
+  { key: "crystal", label: "水晶", kind: "glass", color: [0.97, 0.98, 0.99], ior: 1.52 },
+  { key: "ruby", label: "红宝石", kind: "glass", color: [0.95, 0.05, 0.09], ior: 1.76 },
+  { key: "jade", label: "翡翠", kind: "glass", color: [0.25, 0.9, 0.47], ior: 1.62 },
+];
+
+/** 开场时每个可换材质的物体用哪个预设。 */
+export const DEFAULT_MATERIALS = {
+  teapot: "clay",
+  crystal: "crystal",
+  ruby: "ruby",
+  gold: "gold",
+  pedestal: "stone",
+};
+
+/**
+ * 页面交给追踪器的场景状态。每个任务都带一份，worker 不自己记状态，旧任务和新任务不会串。
+ * rev 每改一次加一，追踪器看到没变就不重新套用。
+ * model 是 "scan"、"procedural" 或 "bunny"。spin 是主体绕石座竖直轴转过的弧度。time 是天色，0 黄昏，1 深夜。
+ * materials 里只放改过的物体：{ preset, color, roughness, ior }，后三项可以没有。
+ * shape 只对曲线生成的壶有用：{ spout, handle, detail }，是改过的 Bézier 控制点和细分疏密，没改过就是 null。
+ * @returns {{rev:number,model:string,spin:number,time:number,materials:object,shape:object|null}}
+ */
+export function defaultSceneState() {
+  return { rev: 0, model: "scan", spin: 0, time: 0, materials: {}, shape: null };
+}
+
+/**
+ * 主体摆在石座上用的那组数：石座轴线和顶面的位置、缩放、绕竖直轴转过的角度（含转盘）。
+ * 页面拿它把曲线生成的壶的控制点从壶自己的坐标系换到世界里画出来，拖动时再换回去。
+ * 壶自己的点 (x, y, z) 到世界：先绕 Y 轴转 angle，再乘 scale，再平移到 origin。
+ * @param {number} [spin=0] 转盘角度
+ * @returns {{origin:number[],scale:number,angle:number}}
+ */
+export function modelFrame(spin = 0) {
+  return { origin: [PIVOT_X, PED_Y, PIVOT_Z], scale: MODEL_SCALE, angle: MODEL_TURN + spin };
+}
 
 
 /**
@@ -92,6 +173,37 @@ export function createTracer(objText) {
   const hitB = makeHit();
   // 每个追踪器自己的低差异序列。不能放在模块顶上，否则同一线程里两次追踪会互相改采样。
   const qmc = { on: false, light: 0, u: new Float64Array(10) };
+  let appliedRev = null;
+
+  /**
+   * 把任务带来的场景状态套到这份场景上：选模型、给物体换材质、记下转盘角度和天色。
+   * 没带状态（静帧工具、自检）就按开场来，材质用建场景时的那几份，出图和以前逐数值相同。
+   * rev 没变就直接返回。同一帧里几十块任务带的是同一份状态，不必每块重套一遍。
+   * @param {object|undefined} state 见 defaultSceneState
+   */
+  function useScene(state) {
+    if (state && state.rev === appliedRev) return;
+    appliedRev = state ? state.rev : null;
+    const s = state || DEFAULT_SCENE;
+    if (s.model === "procedural") {
+      // 曲线生成的壶：控制点或细分变了就重新生成网格、重建 BVH。五千来个三角形，拖控制点时每一帧重建也来得及。
+      const key = s.shape ? JSON.stringify(s.shape) : "";
+      if (key !== scene.shapeKey || !scene.models.procedural) {
+        addModel(scene, "procedural", null, s.shape);
+        scene.shapeKey = key;
+        scene.model = "";
+      }
+    }
+    selectModel(scene, s.model || "scan");
+    for (const key in DEFAULT_MATERIALS) {
+      const spec = s.materials && s.materials[key];
+      setSlot(scene, key, spec ? materialFromSpec(spec, DEFAULT_MATERIALS[key]) : scene.defaults[key]);
+    }
+    scene.spin = s.spin || 0;
+    scene.spinCos = Math.cos(scene.spin);
+    scene.spinSin = Math.sin(scene.spin);
+    scene.time = clamp01(s.time || 0);
+  }
 
   /**
    * 追踪一块像素，返回线性 RGB，长度是 w*h*3。
@@ -105,6 +217,7 @@ export function createTracer(objText) {
   function traceTile(job) {
     const { x, y, w, h, imageW, imageH, kind, sampleIndex } = job;
     let settings = job.settings;
+    useScene(settings.scene);
     if (settings.fast) {
       settings = {
         ...settings,
@@ -182,10 +295,31 @@ export function createTracer(objText) {
    * @returns {number}
    */
   function probe(job) {
+    useScene(job.settings && job.settings.scene);
     const cam = cameraFromJob(job);
     const ray = cameraRay(job.imageW * 0.5, job.imageH * 0.5, job.imageW, job.imageH, cam, 0, null, 0, 0);
     const ok = hitScene(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, 1e-4, 1e9, hitA);
     return ok ? hitA.t : job.focus || 2.5;
+  }
+
+  /**
+   * 拾取。从相机穿过像素 (px, py) 的中心打一条针孔射线，返回它最先打到的物体。
+   * 这就是一条主射线，和成图用的是同一个 cameraRay 和 hitScene，所以点中的一定是画面上看到的那个。
+   * @param {object} job 相机参数，加上 px、py、imageW、imageH
+   * @returns {{hit:boolean,key:string,t?:number,point?:number[]}} key 对应 OBJECTS 里的一项
+   */
+  function pick(job) {
+    useScene(job.settings && job.settings.scene);
+    const cam = cameraFromJob(job);
+    const ray = cameraRay(job.px, job.py, job.imageW, job.imageH, cam, 0, null, 0, 0);
+    const ok = hitScene(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, 1e-4, 1e9, hitA);
+    if (!ok) return { hit: false, key: "none" };
+    return {
+      hit: true,
+      key: OBJECTS[objectId(hitA)].key,
+      t: hitA.t,
+      point: [hitA.px, hitA.py, hitA.pz],
+    };
   }
 
   /**
@@ -202,6 +336,8 @@ export function createTracer(objText) {
    * 间接光只在深度 0、非预览、非导体上追一条。方向按余弦加权取样。
    * missLight 为真时，这条线直接看见灯或窗户就返回黑色，直接光只走阴影射线。
    *
+   * 递归除了受层数限制，还按贡献截断：weight 记着这条光线到像素上最多还剩几成，见 RAY_CUTOFF。
+   *
    * 递归会改写同一份 rec。往下追之前，交点、法线和材质已经抄进局部变量。
    *
    * @param {{ox:number,oy:number,oz:number,dx:number,dy:number,dz:number}} ray 原点与单位方向
@@ -213,14 +349,16 @@ export function createTracer(objText) {
    * @param {boolean} splitUsed 这条路径已经为色散拆过一次
    * @param {object} rec 可复用的命中记录
    * @param {boolean} missLight 为真时，直接看见发光体返回黑色
+   * @param {number} [weight=1] 这条光线算出来的颜色，到像素上最多还剩几成。主射线是 1，
+   *   每往下追一层就乘上那一层的反射或透射系数，乘到 RAY_CUTOFF 以下的那一支不再追
    * @returns {number[]} 线性 RGB
    */
-  function trace(ray, depth, medium, kind, rng, settings, splitUsed, rec, missLight) {
+  function trace(ray, depth, medium, kind, rng, settings, splitUsed, rec, missLight, weight = 1) {
     if (depth > settings.maxDepth) return [0, 0, 0];
     const ok = hitScene(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, 1e-4, 1e9, rec);
     if (!ok) {
       if (medium) return [0, 0, 0];
-      return skyColor(ray.dx, ray.dy, ray.dz);
+      return skyColor(ray.dx, ray.dy, ray.dz, scene.time);
     }
 
     let br = 1;
@@ -233,7 +371,7 @@ export function createTracer(objText) {
     }
 
     if (rec.role === "back") {
-      const win = windowView(rec.px, rec.py);
+      const win = windowView(rec.px, rec.py, scene.time);
       if (win) {
         // 漫反射间接线直接看见窗户时，这份光已经由阴影射线算过。
         if (missLight) return [0, 0, 0];
@@ -242,7 +380,7 @@ export function createTracer(objText) {
     }
     if (rec.emissive) {
       if (missLight) return [0, 0, 0];
-      const e = emissionOf(rec);
+      const e = emissionOf(rec, scene.time);
       return [e[0] * br, e[1] * bg, e[2] * bb];
     }
 
@@ -273,8 +411,8 @@ export function createTracer(objText) {
       const rd = reflectDir(ray.dx, ray.dy, ray.dz, nx, ny, nz);
       const ro = offset(px, py, pz, nx, ny, nz, 1);
       const reflectRay = { ox: ro[0], oy: ro[1], oz: ro[2], dx: rd[0], dy: rd[1], dz: rd[2] };
-      const rc = Fr > 0.004 && depth < settings.maxDepth
-        ? trace(reflectRay, depth + 1, medium, kind, rng, settings, splitUsed, rec, false)
+      const rc = Fr * weight > RAY_CUTOFF && depth < settings.maxDepth
+        ? trace(reflectRay, depth + 1, medium, kind, rng, settings, splitUsed, rec, false, weight * Fr)
         : [0, 0, 0];
 
       if (mat.disperse && settings.dispersion && !splitUsed && outside) {
@@ -283,7 +421,7 @@ export function createTracer(objText) {
         for (let c = 0; c < 3; c++) {
           const refr = refractDir(ray.dx, ray.dy, ray.dz, nx, ny, nz, 1, ior + shifts[c]);
           let tc = 0;
-          if (refr && Ft > 0.004) {
+          if (refr && Ft * weight > RAY_CUTOFF) {
             const to = offset(px, py, pz, nx, ny, nz, -1);
             const next = mat.absorption;
             const col = trace(
@@ -295,7 +433,8 @@ export function createTracer(objText) {
               settings,
               true,
               rec,
-              false
+              false,
+              weight * Ft
             );
             tc = col[c];
           } else {
@@ -308,7 +447,7 @@ export function createTracer(objText) {
 
       let tc = [0, 0, 0];
       const refr = refractDir(ray.dx, ray.dy, ray.dz, nx, ny, nz, etaI, etaT);
-      if (refr && Ft > 0.004 && depth < settings.maxDepth) {
+      if (refr && Ft * weight > RAY_CUTOFF && depth < settings.maxDepth) {
         const to = offset(px, py, pz, nx, ny, nz, -1);
         const nextMed = outside ? mat.absorption : null;
         tc = trace(
@@ -320,7 +459,8 @@ export function createTracer(objText) {
           settings,
           splitUsed,
           rec,
-          false
+          false,
+          weight * Ft
         );
       } else if (!refr) {
         return [rc[0] * br, rc[1] * bg, rc[2] * bb];
@@ -354,7 +494,7 @@ export function createTracer(objText) {
     const lightLimit = scene.lights.length;
     for (let li = 0; li < lightLimit; li++) {
       const light = scene.lights[li];
-      const sample = sampleLight(light, kind, rng, settings, qmc);
+      const sample = sampleLight(light, kind, rng, settings, qmc, scene.time);
       const lx = sample.x - px;
       const ly = sample.y - py;
       const lz = sample.z - pz;
@@ -413,7 +553,7 @@ export function createTracer(objText) {
       kr = fresnel(ndotv, 1, 1.5) * settings.reflectivity * mat.reflect;
     }
 
-    if (kr > 0.004 && depth < settings.maxDepth) {
+    if (kr * weight > RAY_CUTOFF && depth < settings.maxDepth) {
       let rdx = ray.dx - 2 * (ray.dx * nx + ray.dy * ny + ray.dz * nz) * nx;
       let rdy = ray.dy - 2 * (ray.dx * nx + ray.dy * ny + ray.dz * nz) * ny;
       let rdz = ray.dz - 2 * (ray.dx * nx + ray.dy * ny + ray.dz * nz) * nz;
@@ -447,7 +587,8 @@ export function createTracer(objText) {
         settings,
         splitUsed,
         rec,
-        false
+        false,
+        weight * kr
       );
       if (metal) {
         lr += rc[0] * fr * kr;
@@ -478,7 +619,9 @@ export function createTracer(objText) {
         settings,
         splitUsed,
         rec,
-        true
+        true,
+        // 间接光最后要乘反照率、kd 和间接光系数，这条线往下的反射按这个比例算还值不值得追。
+        weight * settings.indirect * mat.kd * Math.max(albedo[0], albedo[1], albedo[2])
       );
       const cap = 3.5;
       lr += albedo[0] * mat.kd * Math.min(ic[0], cap) * settings.indirect;
@@ -606,11 +749,15 @@ export function createTracer(objText) {
         any = true;
       }
     }
-    const boxes = scene.boxes;
-    for (let i = 0; i < boxes.length; i++) {
-      if (hitBox(boxes[i], ox, oy, oz, dx, dy, dz, tMin, best, rec)) {
-        best = rec.t;
-        any = true;
+    // 四根窗框贴着后墙围成一圈。先测它们合起来的那个盒子，打不到就四根都不用测。
+    // 大多数光线（射向灯的阴影射线、地面和球上的反射）根本不往窗那边去。
+    if (hitsBounds(scene.boxBounds, ox, oy, oz, dx, dy, dz, tMin, best)) {
+      const boxes = scene.boxes;
+      for (let i = 0; i < boxes.length; i++) {
+        if (hitBox(boxes[i], ox, oy, oz, dx, dy, dz, tMin, best, rec)) {
+          best = rec.t;
+          any = true;
+        }
       }
     }
     const quads = scene.quads;
@@ -620,19 +767,49 @@ export function createTracer(objText) {
         any = true;
       }
     }
-    if (hitMesh(scene.mesh, ox, oy, oz, dx, dy, dz, tMin, best, rec)) any = true;
+    if (!scene.spin) {
+      if (hitMesh(scene.mesh, ox, oy, oz, dx, dy, dz, tMin, best, rec)) any = true;
+      return any;
+    }
+    // 转盘。主体绕石座的竖直轴转了 spin，网格和 BVH 都不动，改成把射线反着转到主体自己的坐标系里去求交。
+    // 旋转不改变长度，所以 t 在两个坐标系里是同一个数。交点用世界里的射线重算，法线再正着转回来。
+    const c = scene.spinCos;
+    const s = scene.spinSin;
+    const lx = ox - PIVOT_X;
+    const lz = oz - PIVOT_Z;
+    const lox = PIVOT_X + lx * c - lz * s;
+    const loz = PIVOT_Z + lx * s + lz * c;
+    const ldx = dx * c - dz * s;
+    const ldz = dx * s + dz * c;
+    if (hitMesh(scene.mesh, lox, oy, loz, ldx, dy, ldz, tMin, best, rec)) {
+      any = true;
+      rec.px = ox + dx * rec.t;
+      rec.py = oy + dy * rec.t;
+      rec.pz = oz + dz * rec.t;
+      const nx = rec.nx;
+      const nz = rec.nz;
+      rec.nx = nx * c + nz * s;
+      rec.nz = -nx * s + nz * c;
+      const gx = rec.gnx;
+      const gz = rec.gnz;
+      rec.gnx = gx * c + gz * s;
+      rec.gnz = -gx * s + gz * c;
+    }
     return any;
   }
 
   /**
    * 为降噪写引导缓冲。每个像素 8 个数：反照率、朝向相机的法线、距离、是否光滑。
-   * 玻璃和金属标成光滑。降噪时这些像素颜色差一大权重就接近 0，倒影不会被抹平。
+   * 玻璃和金属标成光滑。降噪时这些像素原样保留，也不借给邻居，折射像和倒影不会被抹平。
    * 这里一律用针孔，和光圈无关。光圈拉开后，降噪侧会放宽法线和深度的门槛。
+   * ids 给了就顺手写下每个像素打到的是 OBJECTS 里的第几个。页面用它给选中的物体描边，不必再追一遍。
    * @param {object} job
+   * @param {Uint8Array} [ids] 长度 w*h，没打中的像素保持 0
    * @returns {Float32Array}
    */
-  function traceGuides(job) {
+  function traceGuides(job, ids) {
     const { x, y, w, h, imageW, imageH } = job;
+    useScene(job.settings && job.settings.scene);
     const cam = cameraFromJob(job);
     const out = new Float32Array(w * h * 8);
     for (let j = 0; j < h; j++) {
@@ -646,6 +823,7 @@ export function createTracer(objText) {
           out[o + 6] = 80;
           continue;
         }
+        if (ids) ids[j * w + i] = objectId(hitA);
         let nx = hitA.nx;
         let ny = hitA.ny;
         let nz = hitA.nz;
@@ -662,9 +840,11 @@ export function createTracer(objText) {
           ag = 0.78;
           ab = 0.92;
         } else if (hitA.mat && hitA.mat.kind === "glass") {
-          ar = hitA.mat.disperse ? 0.78 : 0.62;
-          ag = hitA.mat.disperse ? 0.86 : 0.1;
-          ab = hitA.mat.disperse ? 0.94 : 0.1;
+          // 玻璃没有反照率，给一个大致的颜色，只为了让降噪认得出这是另一种表面。
+          const tint = hitA.mat.tint;
+          ar = tint ? tint[0] : hitA.mat.disperse ? 0.78 : 0.62;
+          ag = tint ? tint[1] : hitA.mat.disperse ? 0.86 : 0.1;
+          ab = tint ? tint[2] : hitA.mat.disperse ? 0.94 : 0.1;
         } else {
           const albedo = albedoOf(hitA, job.settings || { reflectivity: 1 });
           ar = albedo[0];
@@ -690,12 +870,18 @@ export function createTracer(objText) {
     traceTile,
     traceGuides,
     probe,
+    pick,
+    /** 这个名字的模型是否已经建好 BVH。 */
+    hasModel: (name) => !!scene.models[name],
+    /** 再装一个 OBJ 模型，摆到石座上并建 BVH。三角形太少（解析失败）时返回 false。 */
+    addModel: (name, text) => addModel(scene, name, text),
     stats: scene.stats,
   };
 }
 
 /**
- * 不打开页面也能核对的不变量：菲涅尔正入射、全内反射、OBJ 拆面、缺法线、壶钮注释、曝光和泛光。
+ * 不打开页面也能核对的不变量：菲涅尔正入射、全内反射、OBJ 拆面、缺法线、壶钮注释、曝光、泛光、降噪、取样，
+ * 以及拾取、转盘、天色和材质。
  * 返回中文原因数组。空数组表示通过。出静帧前会先跑它。
  * @returns {string[]}
  */
@@ -703,14 +889,12 @@ export function selfTest() {
   const errors = [];
   const f0 = fresnel(1, 1, 1.5);
   if (Math.abs(f0 - 0.04) > 0.004) errors.push("fresnel 正入射应为 0.04，得到 " + f0.toFixed(4));
-  const tir = refractDir(0, 1, 0, 0, 0, 1, 1.5, 1);
   // 从玻璃内部水平擦过法线朝外的情形另测：法线 +Z，射线几乎平行表面
   const grazing = refractDir(1, 0, 0.1, 0, 0, -1, 1.5, 1);
   if (grazing) {
     const len = Math.hypot(grazing[0], grazing[1], grazing[2]);
     if (!Number.isFinite(len)) errors.push("折射结果不是有限数");
   }
-  const tirRay = refractDir(0.98, 0, 0.199, 0, 0, -1, 1.5, 1);
   // 入射角很大、从玻璃到空气，应全内反射。归一化一下再测。
   const dx = 0.95;
   const dz = -Math.sqrt(1 - dx * dx);
@@ -831,7 +1015,113 @@ export function selfTest() {
   for (let i = 100; i < 120; i++) subject[i * 3] = subject[i * 3 + 1] = subject[i * 3 + 2] = 1.8;
   const shown = 1.8 * chooseExposure(subject);
   if (shown > 1.05) errors.push("亮部乘曝光后仍超过 1.05，壶身会被压平，得到 " + shown.toFixed(2));
-  void tir;
+  // 降噪：左半是光滑面，上面画一幅对比很低的暗格子，这正是水晶球里被抹掉过的那种细节。右半是带噪声的漫反射。
+  const dw = 16;
+  const dh = 8;
+  const noisy = new Float32Array(dw * dh * 3);
+  const flags = new Float32Array(dw * dh * 8);
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      const i = y * dw + x;
+      const glossy = x < 8;
+      const odd = (x + y) & 1;
+      const value = glossy ? (odd ? 0.16 : 0.1) : (odd ? 0.4 : 0.2);
+      noisy[i * 3] = noisy[i * 3 + 1] = noisy[i * 3 + 2] = value;
+      flags[i * 8] = flags[i * 8 + 1] = flags[i * 8 + 2] = 0.5;
+      flags[i * 8 + 5] = 1;
+      flags[i * 8 + 6] = 2;
+      flags[i * 8 + 7] = glossy ? 1 : 0;
+    }
+  }
+  const smooth = denoise(noisy, flags, dw, dh, 0);
+  let glossyKept = true;
+  let rimKept = true;
+  let flatMin = 1e9;
+  let flatMax = -1e9;
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      const o = (y * dw + x) * 3;
+      if (x < 8 && smooth[o] !== noisy[o]) glossyKept = false;
+      if (x === 8 && smooth[o] !== noisy[o]) rimKept = false;
+      if (x >= 11 && x <= 13 && y >= 2 && y <= 5) {
+        flatMin = Math.min(flatMin, smooth[o]);
+        flatMax = Math.max(flatMax, smooth[o]);
+      }
+    }
+  }
+  if (!glossyKept) errors.push("降噪不应改动玻璃和金属上的像素");
+  if (!rimKept) errors.push("紧挨光滑面的轮廓像素应原样保留");
+  if (!(flatMax - flatMin < 0.1)) {
+    errors.push("平整漫反射上的噪声应被抹平，剩余起伏 " + (flatMax - flatMin).toFixed(3));
+  }
+  // 取样：置换表必须是 0 到 b−1 的一个排列，并且 0 映到 0。
+  for (let d = 0; d < QMC_PRIMES.length; d++) {
+    const base = QMC_PRIMES[d];
+    const perm = QMC_PERMS[d];
+    const seen = new Set(perm);
+    if (perm.length !== base || seen.size !== base || perm[0] !== 0 || Math.max(...perm) !== base - 1) {
+      errors.push("底 " + base + " 的置换表不是 0 到 " + (base - 1) + " 的排列，或 0 没有映到 0");
+    }
+  }
+  // 默认 12 次采样时，每一对维度的两个坐标不能连成一条线。不加扰时底 17、19 和底 23、29 的相关系数都是 1。
+  for (let pair = 0; pair < 5; pair++) {
+    const a = pair * 2;
+    const b = a + 1;
+    let sx = 0;
+    let sy = 0;
+    let sxx = 0;
+    let syy = 0;
+    let sxy = 0;
+    for (let k = 1; k <= 12; k++) {
+      const x = radicalInverse(QMC_PRIMES[a], k, QMC_PERMS[a]);
+      const y = radicalInverse(QMC_PRIMES[b], k, QMC_PERMS[b]);
+      sx += x;
+      sy += y;
+      sxx += x * x;
+      syy += y * y;
+      sxy += x * y;
+    }
+    const cov = sxy / 12 - (sx / 12) * (sy / 12);
+    const corr = cov / Math.sqrt((sxx / 12 - (sx / 12) ** 2) * (syy / 12 - (sy / 12) ** 2));
+    if (!(Math.abs(corr) < 0.5)) {
+      errors.push("底 " + QMC_PRIMES[a] + "、" + QMC_PRIMES[b] + " 的前 12 个点相关系数 " + corr.toFixed(2) + "，两维连成了一条线");
+    }
+  }
+  // 同一个像素里，各维的偏移要各算各的。共用一个偏移时，相邻像素的误差会排成斜条纹。
+  const probeQmc = { on: false, light: 0, u: new Float64Array(10) };
+  armQmc(0, 7, 11, probeQmc);
+  const shifts = new Set();
+  for (let d = 0; d < 10; d++) {
+    const shift = (probeQmc.u[d] - radicalInverse(QMC_PRIMES[d], 1, QMC_PERMS[d]) + 1) % 1;
+    shifts.add(shift.toFixed(6));
+  }
+  if (shifts.size < 10) errors.push("10 个取样维度的像素偏移应各不相同，只有 " + shifts.size + " 个不同的值");
+  // 拾取：开场机位的画面正中是主体。
+  const pickJob = { px: 1, py: 1, imageW: 3, imageH: 3, eye: cam.eye, target: cam.target, fov: cam.fov };
+  const center = tracer.pick(pickJob);
+  if (!center.hit || center.key !== "teapot") errors.push("画面正中应该点中主体，得到 " + center.key);
+  // 转盘：转满一圈和没转一样。这里的壶身是绕石座轴线的旋转曲面，转任意角度，正中那条射线的交点距离都应该几乎不变；
+  // 轴线取错或者射线转反了，这个距离会明显变。
+  const spun = (angle, rev) => tracer.pick({ ...pickJob, settings: { scene: { ...defaultSceneState(), rev, spin: angle } } });
+  const fullTurn = spun(Math.PI * 2, 901);
+  const partTurn = spun(1.1, 902);
+  if (!fullTurn.hit || Math.abs(fullTurn.t - center.t) > 1e-6) errors.push("转盘转满一圈应该和没转一样");
+  if (!partTurn.hit || partTurn.key !== "teapot" || Math.abs(partTurn.t - center.t) > 0.01) {
+    errors.push("转盘转过一个角度后，正中的交点距离不该变，差了 " + (partTurn.hit ? Math.abs(partTurn.t - center.t).toFixed(4) : "没打中"));
+  }
+  // 天色：不传和传 0 逐数值相同，深夜的天比黄昏暗。取窗里远离月亮和星星的一点。
+  const dusk = windowView(0.6, 0.8);
+  const duskZero = windowView(0.6, 0.8, 0);
+  const night = windowView(0.6, 0.8, 1);
+  if (dusk[0] !== duskZero[0] || dusk[1] !== duskZero[1] || dusk[2] !== duskZero[2]) errors.push("天色为 0 时应和原来的黄昏逐数值相同");
+  if (!(night[0] + night[1] + night[2] < (dusk[0] + dusk[1] + dusk[2]) * 0.5)) errors.push("深夜的天应该比黄昏暗一半以上");
+  // 材质：折射率只改玻璃，粗糙度越小 Blinn 指数越大，没改过的预设和建场景时的数值一致。
+  const hardGlass = materialFromSpec({ preset: "crystal", ior: 1.9 }, "clay");
+  if (hardGlass.kind !== "glass" || hardGlass.ior !== 1.9) errors.push("玻璃的折射率应能改写");
+  const smoothClay = materialFromSpec({ roughness: 0.1 }, "clay");
+  const roughClay = materialFromSpec({ roughness: 0.6 }, "clay");
+  if (!(smoothClay.shininess > roughClay.shininess) || smoothClay.kind !== "opaque") errors.push("粗糙度越小，高光指数应该越大");
+  if (materialFromSpec({ ior: 2 }, "clay").ior !== undefined) errors.push("陶没有折射率，不该被写上");
   return errors;
 }
 
@@ -1118,19 +1408,38 @@ function hash2(x, y) {
 
 const QMC_PRIMES = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29];
 
+// 每个底一张数字置换表，进制反转时每一位先查表再倒过来。这是加扰 Halton。
+// 不加扰时，底 b 的前 b−1 个点就是 1/b、2/b、3/b……页面默认只采 12 次，底 17、19、23、29 都还没走完第一圈，
+// 窗户光的两维、GGX 的两维各自连成一条对角线，软阴影里是一道道斜纹，比纯随机还差。
+// 0 固定映到 0，高位补出来的 0 不会被改成别的数字，序列仍然落在 [0, 1) 里。
+// 表是离线挑的：每对底在 4000 组随机置换里，取前 8 到 48 个点对随机朝向的半平面估面积时误差最小的一组。
+const QMC_PERMS = [
+  [0, 1],
+  [0, 1, 2],
+  [0, 4, 3, 1, 2],
+  [0, 5, 3, 1, 2, 6, 4],
+  [0, 9, 3, 7, 4, 2, 6, 10, 1, 5, 8],
+  [0, 2, 4, 10, 7, 12, 3, 5, 9, 8, 11, 1, 6],
+  [0, 12, 10, 1, 15, 7, 2, 8, 4, 16, 3, 9, 14, 6, 13, 11, 5],
+  [0, 1, 17, 15, 10, 4, 2, 12, 13, 5, 11, 9, 14, 18, 3, 16, 8, 7, 6],
+  [0, 15, 19, 3, 10, 2, 20, 11, 9, 16, 21, 7, 6, 17, 8, 5, 22, 1, 13, 18, 4, 12, 14],
+  [0, 25, 1, 3, 10, 14, 26, 13, 2, 5, 11, 23, 22, 15, 4, 8, 24, 17, 16, 20, 21, 18, 28, 9, 12, 27, 6, 19, 7],
+];
+
 /**
- * 进制反转。把 n 按 base 进制写下再倒过来，得到 Halton 序列的一维坐标。
+ * 进制反转。把 n 按 base 进制写下，每一位查置换表，再倒过来，得到加扰 Halton 序列的一维坐标。
  * 低差异序列比纯随机更均匀，同样 12 次采样时锯齿和软阴影噪声更小。
  * @param {number} base 互素的底，这里用前 10 个素数
  * @param {number} n 序号，从 1 起，避开全 0
+ * @param {number[]} perm 这个底的数字置换表，perm[0] 必须是 0
  * @returns {number} [0, 1)
  */
-function radicalInverse(base, n) {
+function radicalInverse(base, n, perm) {
   let inv = 0;
   let digit = 1;
   while (n > 0) {
     digit /= base;
-    inv += digit * (n % base);
+    inv += digit * perm[n % base];
     n = Math.floor(n / base);
   }
   return inv;
@@ -1139,7 +1448,9 @@ function radicalInverse(base, n) {
 /**
  * 为这一个像素的这一次采样准备 10 个 Halton 维。
  * 前两维给像素内抖动，接着给三盏灯各两维，最后两维给 GGX。
- * 每个像素再加一个固定偏移（Cranley–Patterson），相邻像素不会取到序列里的同一个点。
+ * 每一维再加一个由像素坐标和维号哈希出来的偏移（Cranley–Patterson），相邻像素不会取到序列里的同一个点。
+ * 偏移必须每一维各算各的。早先前 4 维共用一个、后 6 维共用一个，而且偏移随像素坐标线性变化，
+ * 相邻像素的误差就排成有规律的斜条纹，而不是散开的噪点。
  * 状态写进调用方传来的 qmc，不放在模块顶上。
  * @param {number} sample 从 0 开始的累积序号
  * @param {{on:boolean,light:number,u:Float64Array}} qmc
@@ -1147,11 +1458,9 @@ function radicalInverse(base, n) {
 function armQmc(sample, px, py, qmc) {
   qmc.on = true;
   qmc.light = 0;
-  const scramble = (px * 0.754877666 + py * 0.56984029) % 1;
-  const scramble2 = (px * 0.56984029 + py * 0.414213562) % 1;
   for (let d = 0; d < 10; d++) {
-    const shift = d < 4 ? scramble : scramble2;
-    qmc.u[d] = (radicalInverse(QMC_PRIMES[d], sample + 1) + shift) % 1;
+    const shift = hashSeed(px, py, d, 97) / 4294967296;
+    qmc.u[d] = (radicalInverse(QMC_PRIMES[d], sample + 1, QMC_PERMS[d]) + shift) % 1;
   }
 }
 
@@ -1233,9 +1542,10 @@ function sampleGGXReflection(nx, ny, nz, vx, vy, vz, alpha, u1, u2) {
  * 窗户这盏灯的颜色只随高度取天光，不把月盘算进去。月盘是眼睛看见的图案，不是单独的光源。
  * @param {object} light kind 为 "quad" 或 "window"
  * @param {{on:boolean,light:number,u:Float64Array}} qmc
+ * @param {number} night 天色，0 黄昏，1 深夜。只影响窗户这盏灯
  * @returns {object} 位置、法线、er/eg/eb、area
  */
-function sampleLight(light, kind, rng, settings, qmc) {
+function sampleLight(light, kind, rng, settings, qmc, night) {
   let u = 0.5;
   let v = 0.5;
   if (light.kind !== "quad") v = 0.55;
@@ -1266,7 +1576,7 @@ function sampleLight(light, kind, rng, settings, qmc) {
   }
   const x = light.x0 + (light.x1 - light.x0) * u;
   const y = light.y0 + (light.y1 - light.y0) * v;
-  const e = windowDiffuse(u, v);
+  const e = windowDiffuse(u, v, night);
   return {
     x,
     y,
@@ -1282,14 +1592,15 @@ function sampleLight(light, kind, rng, settings, qmc) {
 }
 
 /**
- * 射线直接打到发光体时返回的线性颜色。吊灯用材质上的辐射亮度，后墙开口用窗户图案。
+ * 射线直接打到发光体时返回的线性颜色。吊灯和补光板用材质上的辐射亮度，后墙开口用窗户图案。
  * 间接光那条线会在调用前被 missLight 截掉，不会走到这里再加一遍。
  * @param {object} rec
  * @returns {number[]|null}
  */
-function emissionOf(rec) {
-  if (rec.role === "lamp") return [rec.mat.er, rec.mat.eg, rec.mat.eb];
-  if (rec.role === "back") return windowView(rec.px, rec.py);
+function emissionOf(rec, night) {
+  // 吊灯和补光板都按自己的辐射亮度发光。补光板早先漏在这里，照亮了屋子，自己看上去却是一块黑板。
+  if (rec.role === "lamp" || rec.role === "fill") return [rec.mat.er, rec.mat.eg, rec.mat.eb];
+  if (rec.role === "back") return windowView(rec.px, rec.py, night);
   return [0, 0, 0];
 }
 
@@ -1298,25 +1609,29 @@ function emissionOf(rec) {
  * 里面是竖直的黄昏渐变、一轮有半径的月亮、月晕，以及位置固定的星。星用光滑衰减，抖动采样时不会整格跳亮。
  * @param {number} x 世界坐标
  * @param {number} y 世界坐标
+ * @param {number} [night=0] 天色，0 黄昏，1 深夜。只想知道「是不是窗」的地方可以不传
  * @returns {number[]|null} 线性 RGB
  */
-function windowView(x, y) {
+function windowView(x, y, night = 0) {
   const u = (x - WIN.x0) / (WIN.x1 - WIN.x0);
   const v = (y - WIN.y0) / (WIN.y1 - WIN.y0);
   if (u < 0 || u > 1 || v < 0 || v > 1) return null;
-  const sky = skyGradient(v);
+  const sky = skyGradient(v, night);
   const mu = u - 0.46;
   const mv = v - 0.64;
   const md = Math.hypot(mu * 1.05, mv);
   let r = sky[0] * 2.6;
   let g = sky[1] * 2.6;
   let b = sky[2] * 2.6;
+  // 入夜以后天暗下去，月亮和星星反过来更亮。night 为 0 时这几个系数都是 1，和原来的黄昏逐数值相同。
+  const moonGain = 1 + 1.2 * night;
+  const starGain = 1 + 0.6 * night;
   if (md < 0.02) {
-    r += 1.85;
-    g += 1.72;
-    b += 1.58;
+    r += 1.85 * moonGain;
+    g += 1.72 * moonGain;
+    b += 1.58 * moonGain;
   }
-  const corona = Math.exp(-md * md * 90);
+  const corona = Math.exp(-md * md * 90) * (1 + 0.4 * night);
   r += corona * 1.30;
   g += corona * 1.12;
   b += corona * 0.95;
@@ -1332,9 +1647,9 @@ function windowView(x, y) {
     const d = (u - stars[i][0]) ** 2 + (v - stars[i][1]) ** 2;
     const core = Math.exp(-d * 8000);
     const halo = Math.exp(-d * 900);
-    r += core * 6.5 + halo * 0.45;
-    g += core * 7.0 + halo * 0.5;
-    b += core * 8.2 + halo * 0.7;
+    r += (core * 6.5 + halo * 0.45) * starGain;
+    g += (core * 7.0 + halo * 0.5) * starGain;
+    b += (core * 8.2 + halo * 0.7) * starGain;
   }
   return [r, g, b];
 }
@@ -1344,26 +1659,30 @@ function windowView(x, y) {
  * 这样房间被整扇窗照亮，地上不会多出一个月盘形状的影子。
  * @param {number} u 窗面上的横向参数，0 到 1
  * @param {number} v 纵向参数，0 在窗台，1 在窗顶
+ * @param {number} [night=0] 天色
  * @returns {number[]}
  */
-function windowDiffuse(u, v) {
-  const sky = skyGradient(v);
-  return [sky[0] * 0.38, sky[1] * 0.38, sky[2] * 0.38];
+function windowDiffuse(u, v, night = 0) {
+  const sky = skyGradient(v, night);
+  // 深夜天光几乎没有了，补一份很弱的冷色月光，屋里靠窗的一侧还留着一点蓝。
+  return [sky[0] * 0.38 + 0.035 * night, sky[1] * 0.38 + 0.045 * night, sky[2] * 0.38 + 0.07 * night];
 }
 
 /**
  * 窗外天空的竖直渐变。v 靠近 0 是暖色地平线，靠近 1 是冷色天顶。
  * @param {number} v 0 到 1
+ * @param {number} [night=0] 天色，0 黄昏，1 深夜
  * @returns {number[]}
  */
-function skyGradient(v) {
+function skyGradient(v, night = 0) {
   const t = smoothstep(0.02, 0.62, v);
-  const hr = 1.15;
-  const hg = 0.46;
-  const hb = 0.2;
-  const zr = 0.05;
-  const zg = 0.09;
-  const zb = 0.2;
+  // 黄昏的地平线是暖橙色，深夜收成一条很暗的蓝。两头之间按 night 线性过渡。
+  const hr = 1.15 + (0.07 - 1.15) * night;
+  const hg = 0.46 + (0.09 - 0.46) * night;
+  const hb = 0.2 + (0.18 - 0.2) * night;
+  const zr = 0.05 + (0.008 - 0.05) * night;
+  const zg = 0.09 + (0.014 - 0.09) * night;
+  const zb = 0.2 + (0.05 - 0.2) * night;
   return [hr + (zr - hr) * t, hg + (zg - hg) * t, hb + (zb - hb) * t];
 }
 
@@ -1374,10 +1693,10 @@ function skyGradient(v) {
  * @param {number} dx 单位方向
  * @returns {number[]}
  */
-function skyColor(dx, dy, dz) {
+function skyColor(dx, dy, dz, night = 0) {
   const up = clamp01(dy * 0.5 + 0.5);
-  const horizon = [0.55, 0.28, 0.16];
-  const zenith = [0.015, 0.02, 0.06];
+  const horizon = [0.55 + (0.04 - 0.55) * night, 0.28 + (0.05 - 0.28) * night, 0.16 + (0.1 - 0.16) * night];
+  const zenith = [0.015 + (0.004 - 0.015) * night, 0.02 + (0.006 - 0.02) * night, 0.06 + (0.02 - 0.06) * night];
   const skyT = Math.pow(up, 0.75);
   let r = horizon[0] + (zenith[0] - horizon[0]) * skyT;
   let g = horizon[1] + (zenith[1] - horizon[1]) * skyT;
@@ -1399,9 +1718,9 @@ function skyColor(dx, dy, dz) {
   }
   if (dy > 0.15) {
     const s = skyStars(dx, dy, dz);
-    r += s * 3.2;
-    g += s * 3.4;
-    b += s * 3.8;
+    r += s * 3.2 * (1 + night);
+    g += s * 3.4 * (1 + night);
+    b += s * 3.8 * (1 + night);
   }
   return [r, g, b];
 }
@@ -1525,19 +1844,14 @@ const WIN = { x0: -0.82, x1: 0.98, y0: 0.36, y1: 1.92, z: -1.62 };
  * 组装夜窗。六面墙、三颗球、石座、窗框、吊灯、补光、立镜，再加上茶壶网格。
  * 场景由这些数字直接描述，不读外部场景文件。灯表的顺序是吊灯、补光、窗户。
  * 立镜的法线按默认机位算过，反射线指向窗上的月亮。轨道转开之后，镜子里看到的东西会跟着变，这是对的。
+ * 主体模型按名字存在 scene.models 里，当前用的那个挂在 scene.mesh 上，由 selectModel 切换。
  * @param {string|null} objText
  * @returns {object} 图元数组、灯、网格、镜子材质和统计
  */
 function buildScene(objText) {
-  // 指数 100 让肩上的 Blinn 高光比漫反射窄一圈，投影上指得出来。ks 仍是 0.42，不再加成旧壶那一套 0.9。
-  const ceramic = matOpaque({
-    ar: 0.36, ag: 0.16, ab: 0.11,
-    kd: 0.82, ks: 0.42, ka: 0.06, shininess: 100, roughness: 0.38, reflect: 0.1,
-  });
-  const stone = matOpaque({
-    ar: 0.45, ag: 0.42, ab: 0.37,
-    kd: 0.9, ks: 0.06, ka: 0.04, shininess: 18, roughness: 0.55, reflect: 0.35,
-  });
+  // 能在页面上换的五份材质从预设表里取，数值见 presetMaterial。
+  const ceramic = presetMaterial("clay");
+  const stone = presetMaterial("stone");
   const plasterL = matOpaque({
     ar: 0.32, ag: 0.24, ab: 0.19,
     kd: 0.92, ks: 0.04, ka: 0.03, shininess: 12, roughness: 0.7, reflect: 0.25,
@@ -1562,18 +1876,10 @@ function buildScene(objText) {
     ar: 0.32, ag: 0.17, ab: 0.08,
     kd: 0.8, ks: 0.12, ka: 0.03, shininess: 28, roughness: 0.38, reflect: 0.4,
   });
-  const gold = matMetal({ ar: 1, ag: 0.72, ab: 0.28, roughness: 0.07 });
-  const mirrorMat = matMetal({ ar: 0.97, ag: 0.97, ab: 0.96, roughness: 0.015 });
-  const crystal = matGlass({
-    ior: 1.52,
-    absorption: [0.18, 0.14, 0.1],
-    disperse: true,
-  });
-  const ruby = matGlass({
-    ior: 1.76,
-    absorption: [0.35, 6.5, 6.2],
-    disperse: false,
-  });
+  const gold = presetMaterial("gold");
+  const mirrorMat = presetMaterial("silver");
+  const crystal = presetMaterial("crystal");
+  const ruby = presetMaterial("ruby");
   const lampEmit = { er: 7.5, eg: 4.8, eb: 2.8 };
 
   const planes = [
@@ -1585,28 +1891,12 @@ function buildScene(objText) {
     plane(-1, 0, 0, -2.25, plasterR, "right"),
   ];
 
-  let teapot = null;
-  let teapotSource = "程序生成";
-  if (objText) {
-    const loaded = parseOBJ(objText);
-    if (loaded.count > 100) {
-      teapot = loaded;
-      teapotSource = loaded.knobLocal ? "teapot.obj" : "外部 OBJ";
-    }
-  }
-  if (!teapot) teapot = buildTeapot();
-  const pedY = 0.14;
-  placeMesh(teapot, 0.64, pedY, -0.02, -0.02, -0.35);
-
-  const spheres = [
+  const baseSpheres = [
     sphere(-0.72, 0.27, 0.22, 0.26, crystal, "crystal"),
     sphere(0.34, 0.125, 0.58, 0.12, ruby, "ruby"),
     sphere(0.78, 0.19, -0.42, 0.18, gold, "gold"),
   ];
-  if (teapot.knob) {
-    spheres.push(sphere(teapot.knob[0], teapot.knob[1], teapot.knob[2], 0.046, ceramic, "knob"));
-  }
-  const cylinders = [cylinder(-0.02, -0.02, 0.42, 0, pedY, stone, "pedestal")];
+  const cylinders = [cylinder(PIVOT_X, PIVOT_Z, 0.42, 0, PED_Y, stone, "pedestal")];
   const boxes = windowFrames(wood);
   const lamp = makeLamp(lampEmit);
   const fillEmit = { er: 4.2, eg: 4.0, eb: 3.6 };
@@ -1630,25 +1920,210 @@ function buildScene(objText) {
 
   // 左墙镜子在着色时改金属。把镜子材质挂到墙上：albedoOf 返回近白，
   // 但金属与否要在 trace 里知道。这里改 hit 的 mat 会更干净，在 hitScene 之后处理。
-  const mesh = teapot.mesh;
-  mesh.mat = ceramic;
-
-  return {
+  const scene = {
     planes,
-    spheres,
+    baseSpheres,
+    spheres: baseSpheres,
     cylinders,
     boxes,
+    boxBounds: boundsOfBoxes(boxes),
     quads,
     lights,
-    mesh,
+    mesh: null,
+    knob: null,
+    model: "",
+    models: {},
+    // 现在这只曲线生成的壶是按哪一份形状建的。空串是默认形状。
+    shapeKey: "",
     mirror: mirrorMat,
-    stats: {
-      triangles: teapot.count,
-      spheres: spheres.length,
-      planes: planes.length,
-      source: teapotSource,
-    },
+    // 开场的五份材质。页面没改过的物体一直用这几份，默认画面不受材质功能影响。
+    defaults: { teapot: ceramic, crystal, ruby, gold, pedestal: stone },
+    spin: 0,
+    spinCos: 1,
+    spinSin: 0,
+    time: 0,
+    stats: { triangles: 0, spheres: 0, planes: planes.length, source: "", model: "" },
   };
+  if (objText) addModel(scene, "scan", objText);
+  selectModel(scene, "scan");
+  setSlot(scene, "teapot", ceramic);
+  return scene;
+}
+
+// 石座的轴线和顶面高度。主体摆在这里，转盘也绕这条竖直轴转。
+const PIVOT_X = -0.02;
+const PIVOT_Z = -0.02;
+const PED_Y = 0.14;
+// 主体放上石座时的缩放，和绕竖直轴转过的角度。
+const MODEL_SCALE = 0.64;
+const MODEL_TURN = -0.35;
+const DEFAULT_SCENE = defaultSceneState();
+
+/**
+ * 装一个主体模型：解析 OBJ（没给文本就用程序生成的壶），摆到石座上，建 BVH，按名字存进 scene.models。
+ * 程序生成的壶另带一颗壶钮球，它在转盘的轴线上，转起来位置不变。
+ * @param {object} scene
+ * @param {string} name "scan"、"procedural" 或 "bunny"
+ * @param {string|null} objText
+ * @param {object|null} [shape] 只对程序生成的壶有用，见 buildTeapot
+ * @returns {boolean} OBJ 解析出来的三角形太少时不装，返回 false
+ */
+function addModel(scene, name, objText, shape) {
+  let data = null;
+  let source = "程序生成";
+  if (objText) {
+    const loaded = parseOBJ(objText);
+    if (loaded.count > 100) {
+      data = loaded;
+      source = loaded.knobLocal ? "teapot.obj" : "外部 OBJ";
+    }
+  } else {
+    data = buildTeapot(shape);
+  }
+  if (!data) return false;
+  placeMesh(data, MODEL_SCALE, PED_Y, PIVOT_X, PIVOT_Z, MODEL_TURN);
+  scene.models[name] = {
+    mesh: data.mesh,
+    knob: data.knob ? sphere(data.knob[0], data.knob[1], data.knob[2], 0.046, null, "knob") : null,
+    triangles: data.count,
+    source,
+  };
+  return true;
+}
+
+/**
+ * 把主体换成这个名字的模型。程序壶第一次用到时才生成。
+ * 要的模型还没装（比如兔子没下载下来），退回扫描壶；扫描壶也没有，就用程序壶。
+ * 换完以后主体的材质要重新挂，调用方接着会 setSlot。
+ * @param {object} scene
+ * @param {string} name
+ */
+function selectModel(scene, name) {
+  if (name === "procedural" && !scene.models.procedural) addModel(scene, "procedural", null);
+  if (!scene.models[name]) {
+    name = scene.models.scan ? "scan" : "procedural";
+    if (!scene.models[name]) addModel(scene, "procedural", null);
+  }
+  if (scene.model === name) return;
+  const model = scene.models[name];
+  scene.model = name;
+  scene.mesh = model.mesh;
+  scene.knob = model.knob;
+  scene.spheres = model.knob ? scene.baseSpheres.concat([model.knob]) : scene.baseSpheres;
+  scene.stats.triangles = model.triangles;
+  scene.stats.spheres = scene.spheres.length;
+  scene.stats.source = model.source;
+  scene.stats.model = name;
+}
+
+/**
+ * 给一个可换材质的物体挂上材质。主体连同壶钮球一起换。
+ * @param {object} scene
+ * @param {string} key DEFAULT_MATERIALS 里的键
+ * @param {object} mat
+ */
+function setSlot(scene, key, mat) {
+  if (key === "teapot") {
+    scene.mesh.mat = mat;
+    if (scene.knob) scene.knob.mat = mat;
+  } else if (key === "pedestal") {
+    scene.cylinders[0].mat = mat;
+  } else {
+    for (let i = 0; i < scene.baseSpheres.length; i++) {
+      if (scene.baseSpheres[i].role === key) scene.baseSpheres[i].mat = mat;
+    }
+  }
+}
+
+/**
+ * 预设材质的数值。每次调用都返回一份新的，调用方可以放心改。
+ * 紫砂陶的指数 100 让肩上的 Blinn 高光比漫反射窄一圈，投影上指得出来。
+ * 釉面瓷是亮白的底加很窄的高光，reflect 0.85 让它在掠射角映出屋子。
+ * 镜面银和左墙的镜子、立镜是同一组数。水晶带色散，红宝石和翡翠靠吸收系数出颜色。
+ * @param {string} key MATERIAL_PRESETS 里的键
+ * @returns {object}
+ */
+function presetMaterial(key) {
+  switch (key) {
+    case "glaze":
+      return matOpaque({
+        ar: 0.78, ag: 0.8, ab: 0.78,
+        kd: 0.8, ks: 0.9, ka: 0.05, shininess: 260, roughness: 0.05, reflect: 0.85,
+      });
+    case "stone":
+      return matOpaque({
+        ar: 0.45, ag: 0.42, ab: 0.37,
+        kd: 0.9, ks: 0.06, ka: 0.04, shininess: 18, roughness: 0.55, reflect: 0.35,
+      });
+    case "gold":
+      return matMetal({ ar: 1, ag: 0.72, ab: 0.28, roughness: 0.07 });
+    case "silver":
+      return matMetal({ ar: 0.97, ag: 0.97, ab: 0.96, roughness: 0.015 });
+    case "copper":
+      return matMetal({ ar: 0.95, ag: 0.55, ab: 0.38, roughness: 0.3 });
+    case "crystal":
+      return matGlass({ ior: 1.52, absorption: [0.18, 0.14, 0.1], disperse: true });
+    case "ruby":
+      return matGlass({ ior: 1.76, absorption: [0.35, 6.5, 6.2], disperse: false });
+    case "jade": {
+      const jade = matGlass({ ior: 1.62, absorption: [5.2, 0.7, 3.6], disperse: false });
+      jade.tint = [0.25, 0.62, 0.36];
+      return jade;
+    }
+    default:
+      return matOpaque({
+        ar: 0.36, ag: 0.16, ab: 0.11,
+        kd: 0.82, ks: 0.42, ka: 0.06, shininess: 100, roughness: 0.38, reflect: 0.1,
+      });
+  }
+}
+
+/**
+ * 按页面给的说明做一份材质：先取预设，再套上改过的颜色、粗糙度和折射率。
+ * 颜色对陶和金属是反照率。对玻璃是透过去的颜色：越暗的通道吸收越强，系数 6.8 是照着红宝石那组吸收系数定的。
+ * 粗糙度对金属和陶都决定反射瓣的宽窄；陶另外把 Blinn 指数换成 2/α² − 2（α 是粗糙度的平方），高光跟着一起变宽变窄。
+ * 折射率只对玻璃有意义。
+ * @param {{preset?:string,color?:number[],roughness?:number,ior?:number}} spec
+ * @param {string} fallback 没写 preset 时用哪个预设
+ * @returns {object}
+ */
+function materialFromSpec(spec, fallback) {
+  const mat = presetMaterial(spec.preset || fallback);
+  const glass = mat.kind === "glass";
+  if (spec.color) {
+    const c = [clamp01(spec.color[0]), clamp01(spec.color[1]), clamp01(spec.color[2])];
+    if (glass) {
+      mat.absorption = [(1 - c[0]) * 6.8, (1 - c[1]) * 6.8, (1 - c[2]) * 6.8];
+      mat.tint = c;
+    } else {
+      mat.ar = c[0];
+      mat.ag = c[1];
+      mat.ab = c[2];
+    }
+  }
+  if (spec.roughness != null && !glass) {
+    const r = Math.min(1, Math.max(0.01, spec.roughness));
+    mat.roughness = r;
+    if (!mat.metal) mat.shininess = Math.min(400, Math.max(4, 2 / (r * r * r * r) - 2));
+  }
+  if (spec.ior != null && glass) mat.ior = Math.min(2.6, Math.max(1.01, spec.ior));
+  return mat;
+}
+
+/**
+ * 这个命中点属于 OBJECTS 里的第几个。后墙上落在窗口里的算窗，左墙上落在镜面里的算墙上的镜子，其余的墙和天花板都算墙。
+ * @param {object} rec
+ * @returns {number}
+ */
+function objectId(rec) {
+  const role = rec.role;
+  let key = "wall";
+  if (role === "teapot" || role === "knob") key = "teapot";
+  else if (role === "lamp" || role === "fill") key = "lamp";
+  else if (role === "back") key = windowView(rec.px, rec.py) ? "window" : "wall";
+  else if (role === "left") key = mirrorInterior(rec.py, rec.pz) ? "wallmirror" : "wall";
+  else if (OBJECT_INDEX[role] !== undefined) key = role;
+  return OBJECT_INDEX[key];
 }
 
 /**
@@ -1741,6 +2216,65 @@ function windowFrames(wood) {
     box(x0 - t, x0, y0, y1, z0, z1, wood, "frame"),
     box(x1, x1 + t, y0, y1, z0, z1, wood, "frame"),
   ];
+}
+
+/**
+ * 几个轴对齐盒子合起来的包围盒。
+ * @param {object[]} boxes
+ * @returns {{x0:number,x1:number,y0:number,y1:number,z0:number,z1:number}}
+ */
+function boundsOfBoxes(boxes) {
+  const b = { x0: 1e9, x1: -1e9, y0: 1e9, y1: -1e9, z0: 1e9, z1: -1e9 };
+  for (const box of boxes) {
+    b.x0 = Math.min(b.x0, box.x0);
+    b.x1 = Math.max(b.x1, box.x1);
+    b.y0 = Math.min(b.y0, box.y0);
+    b.y1 = Math.max(b.y1, box.y1);
+    b.z0 = Math.min(b.z0, box.z0);
+    b.z1 = Math.max(b.z1, box.z1);
+  }
+  return b;
+}
+
+/**
+ * 射线在 [tMin, tMax] 这一段里有没有穿过这个轴对齐的盒子。只回答有没有，不求交点和法线。
+ * 方向某一分量接近 0 时不做除法，改成看原点在不在这一层里。
+ * @returns {boolean}
+ */
+function hitsBounds(b, ox, oy, oz, dx, dy, dz, tMin, tMax) {
+  let t0 = tMin;
+  let t1 = tMax;
+  if (Math.abs(dx) < 1e-12) {
+    if (ox < b.x0 || ox > b.x1) return false;
+  } else {
+    const inv = 1 / dx;
+    const ta = (b.x0 - ox) * inv;
+    const tb = (b.x1 - ox) * inv;
+    t0 = Math.max(t0, Math.min(ta, tb));
+    t1 = Math.min(t1, Math.max(ta, tb));
+    if (t0 > t1) return false;
+  }
+  if (Math.abs(dy) < 1e-12) {
+    if (oy < b.y0 || oy > b.y1) return false;
+  } else {
+    const inv = 1 / dy;
+    const ta = (b.y0 - oy) * inv;
+    const tb = (b.y1 - oy) * inv;
+    t0 = Math.max(t0, Math.min(ta, tb));
+    t1 = Math.min(t1, Math.max(ta, tb));
+    if (t0 > t1) return false;
+  }
+  if (Math.abs(dz) < 1e-12) {
+    if (oz < b.z0 || oz > b.z1) return false;
+  } else {
+    const inv = 1 / dz;
+    const ta = (b.z0 - oz) * inv;
+    const tb = (b.z1 - oz) * inv;
+    t0 = Math.max(t0, Math.min(ta, tb));
+    t1 = Math.min(t1, Math.max(ta, tb));
+    if (t0 > t1) return false;
+  }
+  return true;
 }
 
 /**
@@ -1950,7 +2484,7 @@ function box(x0, x1, y0, y1, z0, z1, mat, role) {
 
 /**
  * 不透明绝缘体。保留 kd、ks、ka、shininess，供 Blinn–Phong 使用。
- * reflect 再乘到菲涅尔上，紫砂壶是 0.1，所以掠射也不会变成镜子。
+ * reflect 再乘到菲涅尔上，陶壶是 0.1，所以掠射也不会变成镜子。
  * @param {object} o 反照率、光照系数、粗糙度、reflect
  * @returns {object}
  */

@@ -8,7 +8,7 @@
  * 三角形用 Möller–Trumbore：P = D × E2，u、v 是重心坐标，t 由 E2 · (T × E1) 得到。
  * 背面也保留。着色时若法线背对射线再翻转，这样从壶嘴内侧看也不会整片丢弃。
  * 重心坐标同时用来插值三个顶点的法线。几何法线是 E1 × E2，不插值，专供阴影偏移。
- * 遍历用网格自己的栈。一个追踪器不会重入，栈可以复用。
+ * 遍历用网格自己的栈。一个追踪器不会重入，栈可以复用。每个内部节点先走离射线近的孩子。
  * @param {object|null} mesh buildBVH 的结果。还没建好时直接返回 false
  * @param {number} tMax 调用方传入当前最近距离，函数内部会把它收紧
  * @param {object} rec 输出命中
@@ -22,9 +22,64 @@ export function hitMesh(mesh, ox, oy, oz, dx, dy, dz, tMin, tMax, rec) {
   let hit = false;
   const tris = mesh.tris;
   const stride = 21;
+  // 方向的倒数每条射线只算一次。遍历一条射线要测几十个包围盒，每个盒子都重新做三次除法不划算。
+  // 某个分量接近 0 时不取倒数，改成判断原点是否落在这一层里。
+  const flatX = Math.abs(dx) < 1e-12;
+  const flatY = Math.abs(dy) < 1e-12;
+  const flatZ = Math.abs(dz) < 1e-12;
+  const ivx = flatX ? 0 : 1 / dx;
+  const ivy = flatY ? 0 : 1 / dy;
+  const ivz = flatZ ? 0 : 1 / dz;
   while (sp) {
     const node = stack[--sp];
-    if (!aabbHit(node, ox, oy, oz, dx, dy, dz, tMin, tMax)) continue;
+    // 射线和这个节点的包围盒有没有交集，并且相交段和 [tMin, tMax] 有重叠。没有就整个节点跳过。
+    // 三个轴直接写开，不新建数组：这一段是整个追踪器里跑得最多的代码。
+    const mn = node.min;
+    const mx = node.max;
+    let t0 = tMin;
+    let t1 = tMax;
+    if (flatX) {
+      if (ox < mn[0] || ox > mx[0]) continue;
+    } else {
+      let ta = (mn[0] - ox) * ivx;
+      let tb = (mx[0] - ox) * ivx;
+      if (ta > tb) {
+        const swap = ta;
+        ta = tb;
+        tb = swap;
+      }
+      if (ta > t0) t0 = ta;
+      if (tb < t1) t1 = tb;
+      if (t0 > t1) continue;
+    }
+    if (flatY) {
+      if (oy < mn[1] || oy > mx[1]) continue;
+    } else {
+      let ta = (mn[1] - oy) * ivy;
+      let tb = (mx[1] - oy) * ivy;
+      if (ta > tb) {
+        const swap = ta;
+        ta = tb;
+        tb = swap;
+      }
+      if (ta > t0) t0 = ta;
+      if (tb < t1) t1 = tb;
+      if (t0 > t1) continue;
+    }
+    if (flatZ) {
+      if (oz < mn[2] || oz > mx[2]) continue;
+    } else {
+      let ta = (mn[2] - oz) * ivz;
+      let tb = (mx[2] - oz) * ivz;
+      if (ta > tb) {
+        const swap = ta;
+        ta = tb;
+        tb = swap;
+      }
+      if (ta > t0) t0 = ta;
+      if (tb < t1) t1 = tb;
+      if (t0 > t1) continue;
+    }
     if (node.leaf) {
       for (let i = 0; i < node.count; i++) {
         const o = (node.start + i) * stride;
@@ -83,48 +138,28 @@ export function hitMesh(mesh, ox, oy, oz, dx, dy, dz, tMin, tMax, rec) {
         }
       }
     } else {
-      stack[sp++] = node.left;
-      stack[sp++] = node.right;
+      // 先走离射线近的那个孩子。left 在切分轴上坐标较小，射线沿这条轴往正方向走时它更近。
+      // 栈是后进先出，所以近的后压。近处先找到交点，tMax 收紧，远处的盒子多半一测就丢。
+      const along = node.axis === 0 ? dx : node.axis === 1 ? dy : dz;
+      if (along >= 0) {
+        stack[sp++] = node.right;
+        stack[sp++] = node.left;
+      } else {
+        stack[sp++] = node.left;
+        stack[sp++] = node.right;
+      }
     }
   }
   return hit;
 }
 
 /**
- * 射线与轴对齐包围盒是否相交，并且相交段和 [tMin, tMax] 有重叠。
- * 方向某一分量接近 0 时不做除法，改成判断原点是否落在这块平板里。
- * @returns {boolean}
- */
-function aabbHit(node, ox, oy, oz, dx, dy, dz, tMin, tMax) {
-  let t0 = tMin;
-  let t1 = tMax;
-  const o = [ox, oy, oz];
-  const d = [dx, dy, dz];
-  for (let a = 0; a < 3; a++) {
-    const da = d[a];
-    if (Math.abs(da) < 1e-12) {
-      if (o[a] < node.min[a] || o[a] > node.max[a]) return false;
-      continue;
-    }
-    const inv = 1 / da;
-    let ta = (node.min[a] - o[a]) * inv;
-    let tb = (node.max[a] - o[a]) * inv;
-    if (ta > tb) {
-      const tmp = ta;
-      ta = tb;
-      tb = tmp;
-    }
-    t0 = Math.max(t0, ta);
-    t1 = Math.min(t1, tb);
-    if (t0 > t1) return false;
-  }
-  return true;
-}
-
-/**
  * 为三角网格建一棵二叉树。每个三角形预先展开成顶点、两条边、三个顶点法线，求交时不再回查索引。
- * 划分方式：取包围盒最长的轴，按三角形中心排序，从中间切开。叶子最多 4 个三角形。
- * 这是中点划分，不是表面积启发式。夜窗的壶大约两万个三角形，沿盒子往下走，不必每条射线扫全部。
+ * 划分方式是分桶的表面积启发式（SAH）：取三角形中心分布最长的轴，把中心分进 16 个桶，
+ * 在 15 个桶缝里挑「左盒表面积 × 左边个数 + 右盒表面积 × 右边个数」最小的一处切开。
+ * 射线打中一个盒子的机会和它的表面积成正比，所以这个和估的是切完以后平均要测多少个三角形。
+ * 叶子最多 4 个三角形。中心挤在一起分不开时，退回按中心排序、从中间切开。
+ * 夜窗的壶有七万多个三角形。早先一律从中间切，换成完整扫描后每次采样慢了四分之一；改成 SAH 并且先走近处的孩子之后，比两万面时还快一点。
  * @param {Float32Array} positions xyz 紧密排列
  * @param {Float32Array} normals 与 positions 等长，单位向量
  * @param {Uint32Array} indices 每三个一组
@@ -222,8 +257,89 @@ export function buildBVH(positions, normals, indices, mat) {
     return { min, max };
   }
   /**
+   * 包围盒表面积的一半。比较代价时只看相对大小，不必乘 2。空盒返回 0。
+   * @param {number[]} min
+   * @param {number[]} max
+   * @returns {number}
+   */
+  function halfArea(min, max) {
+    const x = max[0] - min[0];
+    const y = max[1] - min[1];
+    const z = max[2] - min[2];
+    return x < 0 ? 0 : x * y + y * z + z * x;
+  }
+  /**
+   * 按表面积启发式把一组三角形分成两半。
+   * 三角形按中心在 axis 上的位置落进 16 个桶，每个桶记下个数和包围盒。
+   * 先从右往左扫一遍，记下每条桶缝右边的表面积和个数；再从左往右扫，逐条桶缝算代价，取最小的。
+   * 所有三角形落在同一个桶里时没有可切的缝，返回 null。
+   * @param {object[]} list
+   * @param {number} axis 切分轴
+   * @param {number} lo 中心在这条轴上的最小值
+   * @param {number} span 中心在这条轴上的跨度，大于 0
+   * @returns {object[][]|null} [左半, 右半]
+   */
+  function sahSplit(list, axis, lo, span) {
+    const B = 16;
+    const count = new Int32Array(B);
+    const bmin = [];
+    const bmax = [];
+    for (let b = 0; b < B; b++) {
+      bmin.push([1e9, 1e9, 1e9]);
+      bmax.push([-1e9, -1e9, -1e9]);
+    }
+    const scale = B / span;
+    /** 这个三角形的中心落在第几个桶。最右端的中心算进最后一个桶。 */
+    const binOf = (item) => Math.min(B - 1, ((item.c[axis] - lo) * scale) | 0);
+    for (let i = 0; i < list.length; i++) {
+      const b = binOf(list[i]);
+      count[b]++;
+      for (let a = 0; a < 3; a++) {
+        bmin[b][a] = Math.min(bmin[b][a], list[i].min[a]);
+        bmax[b][a] = Math.max(bmax[b][a], list[i].max[a]);
+      }
+    }
+    const rightArea = new Float64Array(B);
+    const rightCount = new Int32Array(B);
+    let min = [1e9, 1e9, 1e9];
+    let max = [-1e9, -1e9, -1e9];
+    let n = 0;
+    for (let b = B - 1; b > 0; b--) {
+      for (let a = 0; a < 3; a++) {
+        min[a] = Math.min(min[a], bmin[b][a]);
+        max[a] = Math.max(max[a], bmax[b][a]);
+      }
+      n += count[b];
+      rightArea[b] = halfArea(min, max);
+      rightCount[b] = n;
+    }
+    min = [1e9, 1e9, 1e9];
+    max = [-1e9, -1e9, -1e9];
+    n = 0;
+    let bestCost = Infinity;
+    let bestCut = -1;
+    for (let b = 0; b < B - 1; b++) {
+      for (let a = 0; a < 3; a++) {
+        min[a] = Math.min(min[a], bmin[b][a]);
+        max[a] = Math.max(max[a], bmax[b][a]);
+      }
+      n += count[b];
+      if (n === 0 || rightCount[b + 1] === 0) continue;
+      const cost = halfArea(min, max) * n + rightArea[b + 1] * rightCount[b + 1];
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestCut = b;
+      }
+    }
+    if (bestCut < 0) return null;
+    const left = [];
+    const right = [];
+    for (let i = 0; i < list.length; i++) (binOf(list[i]) <= bestCut ? left : right).push(list[i]);
+    return [left, right];
+  }
+  /**
    * 递归二分。叶子写下三角形并返回叶节点，否则返回带 left/right 的内部节点。
-   * 排序发生在原数组的切片上，不会打乱其他分支已经排好的顺序。
+   * 内部节点记下切分轴，left 是这条轴上坐标较小的一半，遍历时靠它决定先走哪边。
    * @param {object[]} list
    * @returns {object}
    */
@@ -233,15 +349,28 @@ export function buildBVH(positions, normals, indices, mat) {
       const start = emitRange(list);
       return { leaf: true, start, count: list.length, min: box.min, max: box.max };
     }
-    const ext = [box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]];
+    const cmin = [1e9, 1e9, 1e9];
+    const cmax = [-1e9, -1e9, -1e9];
+    for (let i = 0; i < list.length; i++) {
+      for (let a = 0; a < 3; a++) {
+        cmin[a] = Math.min(cmin[a], list[i].c[a]);
+        cmax[a] = Math.max(cmax[a], list[i].c[a]);
+      }
+    }
     let axis = 0;
-    if (ext[1] > ext[axis]) axis = 1;
-    if (ext[2] > ext[axis]) axis = 2;
-    list.sort((p, q) => p.c[axis] - q.c[axis]);
-    const mid = list.length >> 1;
-    const left = split(list.slice(0, mid));
-    const right = split(list.slice(mid));
-    return { leaf: false, left, right, min: box.min, max: box.max };
+    if (cmax[1] - cmin[1] > cmax[axis] - cmin[axis]) axis = 1;
+    if (cmax[2] - cmin[2] > cmax[axis] - cmin[axis]) axis = 2;
+    const span = cmax[axis] - cmin[axis];
+    let halves = span > 1e-9 ? sahSplit(list, axis, cmin[axis], span) : null;
+    if (!halves) {
+      // 中心挤在一起，没有可切的桶缝。按中心排序从中间切开，保证两边都不空。
+      list.sort((p, q) => p.c[axis] - q.c[axis]);
+      const mid = list.length >> 1;
+      halves = [list.slice(0, mid), list.slice(mid)];
+    }
+    const left = split(halves[0]);
+    const right = split(halves[1]);
+    return { leaf: false, left, right, axis, min: box.min, max: box.max };
   }
   const root = split(items);
   return { tris: ordered, root, mat, stack: new Array(64) };
@@ -552,17 +681,12 @@ export function teapotToOBJ() {
 }
 
 /**
- * 生成茶壶网格。壶身和壶盖是旋转曲面，剖面用 Catmull–Rom。
- * 壶嘴和壶把是沿三次 Bézier 扫出来的圆管，半径从根部收到嘴端。
- * 壶钮不进网格，只记下局部坐标，加载后作为一颗解析球放上去。
- * 这不是 Newell 的 Utah 茶壶。三角形数由剖分参数决定，当前导出是 5500。
- * @returns {{positions:Float32Array,normals:Float32Array,indices:Uint32Array,count:number,knobLocal:number[],mat:null}}
+ * 曲线生成的壶用到的全部控制点，壶自己的坐标系，Y 轴是旋转轴。
+ * body 和 lid 是剖面，每个点是 [高度 y, 半径 r]，Catmull–Rom 曲线依次穿过它们，再绕 Y 轴转成壶身和壶盖。
+ * spout 和 handle 各是一条三次 Bézier 的四个控制点 [x, y, z]，都在 z = 0 的平面里，圆管沿着它扫出来。
  */
-export function buildTeapot() {
-  const positions = [];
-  const normals = [];
-  const indices = [];
-  const body = [
+export const TEAPOT_SHAPE = {
+  body: [
     [0.0, 0.4],
     [0.02, 0.48],
     [0.08, 0.62],
@@ -575,49 +699,86 @@ export function buildTeapot() {
     [1.0, 0.40],
     [1.07, 0.45],
     [1.13, 0.49],
-  ];
-  addRevolution(positions, normals, indices, (t) => catmull(body, t), 36, 48, true);
-  const lid = [
+  ],
+  lid: [
     [1.02, 0.34],
     [1.06, 0.42],
     [1.09, 0.32],
     [1.16, 0.20],
     [1.24, 0.09],
     [1.30, 0.0],
-  ];
-  addRevolution(positions, normals, indices, (t) => catmull(lid, t), 16, 32, true);
-  addTube(
-    positions,
-    normals,
-    indices,
-    [
-      [0.55, 0.55, 0],
-      [1.05, 0.5, 0],
-      [1.45, 0.95, 0],
-      [1.18, 1.2, 0],
-    ],
-    0.09,
-    0.035,
-    18,
-    14,
-    true
-  );
-  addTube(
-    positions,
-    normals,
-    indices,
-    [
-      [-0.5, 0.38, 0],
-      [-1.25, 0.32, 0],
-      [-1.32, 0.98, 0],
-      [-0.42, 0.98, 0],
-    ],
-    0.055,
-    0.05,
-    16,
-    12,
-    true
-  );
+  ],
+  spout: [
+    [0.55, 0.55, 0],
+    [1.05, 0.5, 0],
+    [1.45, 0.95, 0],
+    [1.18, 1.2, 0],
+  ],
+  handle: [
+    [-0.5, 0.38, 0],
+    [-1.25, 0.32, 0],
+    [-1.32, 0.98, 0],
+    [-0.42, 0.98, 0],
+  ],
+};
+
+/**
+ * 把生成壶的几条曲线取样成折线，给页面画在画面上。坐标都在壶自己的 z = 0 平面里，每个点是 [x, y]。
+ * 剖面给的是右半边（x = r），左半边由调用方镜像。Bézier 另外带上四个控制点，页面用它们画控制多边形。
+ * 取样用的就是建网格的那两个函数 catmull 和 cubic，画出来的线和壶的形状是同一条曲线。
+ * @param {{spout?:number[][],handle?:number[][]}} [shape]
+ * @param {number} [steps=48] 每条曲线取多少段
+ * @returns {{body:number[][],lid:number[][],bodyPoints:number[][],lidPoints:number[][],spout:{points:number[][],curve:number[][]},handle:{points:number[][],curve:number[][]}}}
+ */
+export function teapotCurves(shape, steps = 48) {
+  const profile = (points) => {
+    const line = [];
+    for (let i = 0; i <= steps; i++) {
+      const p = catmull(points, i / steps);
+      line.push([p.r, p.y]);
+    }
+    return line;
+  };
+  const bezier = (points) => {
+    const curve = [];
+    for (let i = 0; i <= steps; i++) {
+      const p = cubic(points, i / steps);
+      curve.push([p[0], p[1]]);
+    }
+    return { points: points.map((p) => [p[0], p[1]]), curve };
+  };
+  return {
+    body: profile(TEAPOT_SHAPE.body),
+    lid: profile(TEAPOT_SHAPE.lid),
+    bodyPoints: TEAPOT_SHAPE.body.map((p) => [p[1], p[0]]),
+    lidPoints: TEAPOT_SHAPE.lid.map((p) => [p[1], p[0]]),
+    spout: bezier((shape && shape.spout) || TEAPOT_SHAPE.spout),
+    handle: bezier((shape && shape.handle) || TEAPOT_SHAPE.handle),
+  };
+}
+
+/**
+ * 生成茶壶网格。壶身和壶盖是旋转曲面，剖面用 Catmull–Rom。
+ * 壶嘴和壶把是沿三次 Bézier 扫出来的圆管，半径从根部收到嘴端。
+ * 壶钮不进网格，只记下局部坐标，加载后作为一颗解析球放上去。
+ * 这不是 Newell 的 Utah 茶壶。三角形数由剖分参数决定，默认是 5500。
+ * shape 可以改写壶嘴和壶把的四个 Bézier 控制点，以及细分的疏密。页面上拖控制点、调细分滑条时传进来。
+ * @param {{spout?:number[][],handle?:number[][],detail?:number}} [shape] 不传就是默认的壶
+ * @returns {{positions:Float32Array,normals:Float32Array,indices:Uint32Array,count:number,knobLocal:number[],mat:null}}
+ */
+export function buildTeapot(shape) {
+  const spout = (shape && shape.spout) || TEAPOT_SHAPE.spout;
+  const handle = (shape && shape.handle) || TEAPOT_SHAPE.handle;
+  const detail = (shape && shape.detail) || 1;
+  /** 这一处的细分段数。detail 是 1 时就是原来的段数，最少留 3 段，不然围不成一圈。 */
+  const n = (base) => Math.max(3, Math.round(base * detail));
+  const positions = [];
+  const normals = [];
+  const indices = [];
+  addRevolution(positions, normals, indices, (t) => catmull(TEAPOT_SHAPE.body, t), n(36), n(48), true);
+  addRevolution(positions, normals, indices, (t) => catmull(TEAPOT_SHAPE.lid, t), n(16), n(32), true);
+  addTube(positions, normals, indices, spout, 0.09, 0.035, n(18), n(14), true);
+  addTube(positions, normals, indices, handle, 0.055, 0.05, n(16), n(12), true);
   const knobLocal = [0, 1.34, 0];
   return {
     positions: Float32Array.from(positions),

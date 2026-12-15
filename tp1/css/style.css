@@ -24,6 +24,17 @@ html, body {
   background: var(--room);
 }
 
+/* 选中物体的描边。和画面叠在一起，同样铺满窗口，指针穿过去落在 canvas 上。 */
+#overlay,
+#curves {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
 /* 标题压在画面上，不接指针，拖动仍然作用在 canvas。 */
 header {
   position: absolute;
@@ -68,6 +79,146 @@ h1 {
   margin: 8px 0 0;
   font-size: 13px;
   color: var(--paper-dim);
+}
+
+/* 右上角的一列：机位、场景、选中物体的材质。底下的参数条管怎么追，这一列管追什么、从哪看。 */
+.stage {
+  position: absolute;
+  z-index: 2;
+  top: 28px;
+  right: 32px;
+  width: 196px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  color: var(--paper);
+  font-family: Outfit, "PingFang SC", "Noto Sans SC", sans-serif;
+  font-size: 13px;
+  font-weight: 380;
+  /* 这一列本身不挡指针，只有里面的控件接。控件之间的空当可以照常拖画面，压在底下的控制点也抓得到。 */
+  pointer-events: none;
+}
+
+.stage button,
+.stage label,
+.stage select,
+.stage input {
+  pointer-events: auto;
+}
+
+.stage::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -28px -32px -56px -88px;
+  background: linear-gradient(270deg, rgba(22, 19, 15, 0.72), rgba(22, 19, 15, 0.5) 58%, rgba(22, 19, 15, 0));
+  /* 底边也淡出去，不在画面上留一条横线。 */
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 56px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 56px), transparent);
+  pointer-events: none;
+}
+
+.stage section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.stage h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--paper-dim);
+}
+
+.stage label {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.stage label span {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--paper-dim);
+}
+
+/* 名字和控件排在同一行的那几项：主体、材质、颜色。 */
+.stage label.line {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.stage output {
+  color: var(--paper);
+  font-variant-numeric: tabular-nums;
+}
+
+.stage input[type="range"] {
+  width: 100%;
+}
+
+.stage select {
+  max-width: 124px;
+}
+
+.shots,
+.toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+/* 开着的开关和当前所在的机位用金色标出来。 */
+button[aria-pressed="true"],
+.shots button.here {
+  color: var(--gold);
+  border-bottom-color: var(--gold);
+}
+
+input:disabled {
+  opacity: 0.3;
+}
+
+input[type="color"] {
+  width: 44px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(246, 239, 228, 0.4);
+  border-radius: 0;
+  background: none;
+  cursor: pointer;
+}
+
+#material-box,
+#curve-box {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+/* 上面写了 display，hidden 属性自己的 display:none 会被盖掉，这里补回来。 */
+#material-box[hidden],
+#curve-box[hidden] {
+  display: none;
+}
+
+#shape-reset,
+#mat-reset {
+  align-self: flex-start;
+  color: var(--paper-dim);
+}
+
+/* 按 H 收起所有面板，只留画面。 */
+body.bare header,
+body.bare .stage,
+body.bare .dock,
+body.bare .progress {
+  display: none;
 }
 
 /* 底部参数条。滑条改变追踪，曝光滑条只重做色调映射。 */
@@ -202,6 +353,18 @@ input[type="checkbox"]:focus-visible {
 }
 
 @media (max-width: 720px) {
+  /* 窄屏放不下一列，改成贴着标题下面横排的三组。 */
+  .stage {
+    top: 150px;
+    left: 16px;
+    right: 16px;
+    width: auto;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 12px 24px;
+  }
+  .stage::before { inset: -10px -16px; background: rgba(22, 19, 15, 0.55); }
+  .stage section { width: 150px; }
   header { top: 16px; left: 16px; right: 16px; }
   .dock { padding: 36px 16px 16px; gap: 14px 18px; }
   input[type="range"] { width: 108px; }

@@ -322,9 +322,63 @@ function clamp255(v) {
 }
 
 /**
+ * 标出降噪时原样保留的像素，1 表示不滤、也不借给邻居。
+ *
+ * 玻璃和金属始终保留。它们的颜色来自确定的反射和折射光线，折射像和色边是信号，不是噪声。
+ * 早先只靠「颜色差大就不平均」来保护它们，门槛是线性亮度的绝对值，而这间屋子偏暗，
+ * 球里的地平线和边缘色边都落在门槛以内，降噪后整颗水晶球糊成一团。
+ *
+ * 针孔下再保留轮廓：引导缓冲和上下左右任一邻居明显不同的像素。
+ * 引导每像素只有一条穿过中心的光线，而颜色是多次抖动采样的平均，轮廓像素里本来混着两侧的颜色。
+ * 按引导把它归到其中一侧去平均，这份混合就没了，边缘重新变成台阶。
+ * 光圈拉开后不标轮廓：引导仍是针孔下的，虚化后的边缘不在那里。
+ * @param {Float32Array} guide 每像素 8 个数，见 traceGuides
+ * @param {boolean} dof 光圈是否拉开
+ * @returns {Uint8Array}
+ */
+function keepMask(guide, w, h, dof) {
+  const keep = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const g = i * 8;
+      if (guide[g + 7] > 0.5) {
+        keep[i] = 1;
+        continue;
+      }
+      if (dof) continue;
+      const depth = guide[g + 6];
+      for (let k = 0; k < 4; k++) {
+        const xx = k === 0 ? x - 1 : k === 1 ? x + 1 : x;
+        const yy = k === 2 ? y - 1 : k === 3 ? y + 1 : y;
+        if (xx < 0 || xx >= w || yy < 0 || yy >= h) continue;
+        const q = (yy * w + xx) * 8;
+        const dnx = guide[g + 3] - guide[q + 3];
+        const dny = guide[g + 4] - guide[q + 4];
+        const dnz = guide[g + 5] - guide[q + 5];
+        const dax = guide[g] - guide[q];
+        const day = guide[g + 1] - guide[q + 1];
+        const daz = guide[g + 2] - guide[q + 2];
+        // 法线门槛和滤波里硬切邻居的门槛相同。反照率 0.01 对应两种地砖的交界。深度按距离的 6% 算。
+        if (
+          guide[q + 7] > 0.5 ||
+          dnx * dnx + dny * dny + dnz * dnz > 0.35 ||
+          dax * dax + day * day + daz * daz > 0.01 ||
+          Math.abs(depth - guide[q + 6]) > 0.06 * depth
+        ) {
+          keep[i] = 1;
+          break;
+        }
+      }
+    }
+  }
+  return keep;
+}
+
+/**
  * 边缘停止的 À-Trous 小波，四趟，步长 1、2、4、8。用来抹平一次间接光和软阴影留下的噪声。
- * 权重同时看颜色差、法线差、反照率差和深度差。任一差很大，这个邻居就不参与平均，轮廓和地砖缝留得住。
- * 引导缓冲把玻璃和金属标成光滑：这些像素颜色差一大，权重接近 0，倒影不会被抹成一片。
+ * 权重同时看颜色差、法线差、反照率差和深度差。任一差很大，这个邻居就不参与平均，地砖缝留得住。
+ * 玻璃、金属和轮廓像素不进滤波，见 keepMask。水晶球里的折射像、边缘色边和抖动采样得到的抗锯齿都原样留下。
  * 引导是针孔下的法线和深度。光圈拉开后颜色已经虚了，硬切边缘会在虚化处留一圈噪点，所以景深时放宽门槛。
  * 不修改传入的 color 和 guide。返回新的线性 RGB。
  * @param {Float32Array} color 线性 RGB
@@ -336,6 +390,7 @@ export function denoise(color, guide, w, h, aperture = 0) {
   const kernel = [1 / 16, 1 / 4, 3 / 8, 1 / 4, 1 / 16];
   // 引导缓冲是针孔下的法线和深度。光圈拉开后颜色已经虚了，硬切边缘会在虚化处留一圈噪点。
   const dof = aperture > 1e-4;
+  const keep = keepMask(guide, w, h, dof);
   let src = new Float32Array(color);
   let dst = new Float32Array(color.length);
   for (let pass = 0; pass < 4; pass++) {
@@ -348,6 +403,12 @@ export function denoise(color, guide, w, h, aperture = 0) {
         const cr = src[i * 3];
         const cg = src[i * 3 + 1];
         const cb = src[i * 3 + 2];
+        if (keep[i]) {
+          dst[i * 3] = cr;
+          dst[i * 3 + 1] = cg;
+          dst[i * 3 + 2] = cb;
+          continue;
+        }
         const nr = guide[g + 3];
         const ng = guide[g + 4];
         const nb = guide[g + 5];
@@ -364,6 +425,8 @@ export function denoise(color, guide, w, h, aperture = 0) {
             const xx = x + kx * step;
             if (xx < 0 || xx >= w) continue;
             const j = yy * w + xx;
+            // 保留的像素也不借给邻居：玻璃里是另一幅画面，轮廓像素里混着另一侧的颜色。
+            if (keep[j]) continue;
             const q = j * 8;
             const dnx = nr - guide[q + 3];
             const dny = ng - guide[q + 4];
@@ -385,9 +448,7 @@ export function denoise(color, guide, w, h, aperture = 0) {
             const dg = cg - src[j * 3 + 1];
             const db = cb - src[j * 3 + 2];
             const cd = dr * dr + dg * dg + db * db;
-            const shiny = guide[g + 7] > 0.5 || guide[q + 7] > 0.5;
-            if (shiny) wc = Math.exp(-cd / 0.015);
-            else if (pass > 0) wc = Math.exp(-cd / (sigmaColor * sigmaColor));
+            if (pass > 0) wc = Math.exp(-cd / (sigmaColor * sigmaColor));
             const weight = kwy * kernel[kx + 2] * wn * wa * wd * wc;
             sr += src[j * 3] * weight;
             sg += src[j * 3 + 1] * weight;
